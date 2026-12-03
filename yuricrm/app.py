@@ -46,6 +46,7 @@ def secret_store():
 def save_secrets(x):
     tmp=SECRETS_FILE.with_suffix('.tmp');tmp.write_bytes(protect(json.dumps(x).encode()))
     os.replace(tmp,SECRETS_FILE)
+    if secret_store()!=x: raise SecretStorageError('Ключи не удалось прочитать после сохранения в Windows')
 def now(): return datetime.now(TZ).isoformat(timespec='seconds')
 def today(): return datetime.now(TZ).date().isoformat()
 class Connection(sqlite3.Connection):
@@ -479,7 +480,13 @@ class Handler(BaseHTTPRequestHandler):
                 else: self.send_error(404);return
             self.respond(out)
         except Exception as e:
-            message=str(e) if isinstance(e,(ValueError,SecretStorageError)) else 'Операция не выполнена. Проверьте настройки и повторите попытку.'
+            if isinstance(e,urllib.error.HTTPError):
+                try:
+                    payload=json.loads(e.read(4096)); detail=payload.get('error',{}); detail=detail.get('message','') if isinstance(detail,dict) else str(detail)
+                except Exception: detail=''
+                message=f'Сервис карт ответил HTTP {e.code}'+(f': {detail}' if detail else '. Проверьте тип ключа и права доступа к API')
+            elif isinstance(e,urllib.error.URLError): message='Нет соединения с сервисом карт: '+str(e.reason)[:150]
+            else: message=str(e) if isinstance(e,(ValueError,SecretStorageError)) else 'Операция не выполнена. Проверьте настройки и повторите попытку.'
             self.respond({'error':message[:400]},400)
 
 def run_server():
