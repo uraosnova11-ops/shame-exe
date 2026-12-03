@@ -23,7 +23,8 @@ class YuriCRMTest(unittest.TestCase):
             cid=app.add_company(c,dict(name='Пекарня Тест',category='пекарня',address='Ростов-на-Дону',source='import',source_id='one',contacts='+7 928 123-45-67',map_url='https://2gis.ru/example'))
             row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
             self.assertEqual(row['phone'], '+79281234567')
-            self.assertEqual(row['status'], 'Новая')
+            self.assertEqual(row['status'], 'Сообщение подготовлено')
+            self.assertIn('Пекарня Тест',row['draft_message'])
             self.assertFalse(c.execute("SELECT 1 FROM jobs WHERE kind='send'").fetchone())
     def test_mobile_access_token_created(self):
         with app.db() as c: self.assertTrue(app.settings(c).get('mobile_token'))

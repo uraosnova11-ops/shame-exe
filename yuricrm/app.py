@@ -102,6 +102,10 @@ def init():
         c.execute("UPDATE companies SET status=CASE WHEN status IN ('написал','Ответил','Не подходит','Новая','Сообщение подготовлено') THEN status WHEN status IN ('отправлено','в очереди') THEN 'Написал' WHEN status IN ('получен ответ','заинтересован') THEN 'Ответил' WHEN status='отказ' THEN 'Не подходит' WHEN draft_message<>'' THEN 'Сообщение подготовлено' ELSE 'Новая' END")
         c.execute("UPDATE jobs SET state='cancelled' WHERE kind='send' AND state IN ('queued','running')")
         c.execute("UPDATE jobs SET state='queued',next_at=0 WHERE state='running'")
+        # Older searches had an empty draft until the user ran site analysis.
+        s=settings(c)
+        for row in c.execute("SELECT * FROM companies WHERE draft_message='' AND status IN ('Новая','Сообщение подготовлено')").fetchall():
+            c.execute("UPDATE companies SET draft_message=?,status='Сообщение подготовлено' WHERE id=?",(make_message(row,s),row['id']))
 
 def settings(c): return json.loads(c.execute('SELECT body FROM settings WHERE id=1').fetchone()['body'])
 def event(c, action, detail): c.execute('INSERT INTO events(at,action,detail) VALUES(?,?,?)',(now(),action,str(detail)[:500]))
@@ -145,6 +149,8 @@ def add_company(c, x):
     phone=normalized_phone(x.get('phone') or x.get('contacts'))
     evidence=str(x.get('contact_evidence') or x.get('map_url') or x.get('website') or '')[:500]
     c.execute('UPDATE companies SET telegram_username=?,telegram_url=?,phone=?,contact_source=? WHERE id=?',(username,tg_url,phone,evidence,cur.lastrowid))
+    fresh=c.execute('SELECT * FROM companies WHERE id=?',(cur.lastrowid,)).fetchone()
+    c.execute("UPDATE companies SET draft_message=?,status='Сообщение подготовлено' WHERE id=?",(make_message(fresh,settings(c)),cur.lastrowid))
     event(c,'company_added',f'{cur.lastrowid}: {name} ({source})')
     if settings(c).get('auto_search'): queue(c,'analyze',cur.lastrowid)
     return cur.lastrowid
@@ -292,10 +298,10 @@ def screenshot(page):
 def make_message(row, s):
     analysis=json.loads(row['analysis'] or '{}')
     if not row['website']:
-        fact='В карточке компании я не нашёл ссылки на сайт.'
+        fact=f"В карточке компании «{row['name']}» я не нашёл ссылки на сайт."
     else:
         technical=next((f['text'] for f in analysis.get('findings',[]) if f.get('type')=='technical'), '')
-        fact=(technical.rstrip('.')+'.') if technical else f"Посмотрел сайт компании «{row['name']}» и вижу возможность сделать информацию об услугах удобнее для посетителей с телефона."
+        fact=(technical.rstrip('.')+'.') if technical else f"В карточке компании «{row['name']}» увидел ссылку на сайт."
     demo=' Я также подготовил независимый пример страницы — могу показать его.' if row['demo_path'] else ''
     return f"Здравствуйте! Меня зовут {s['name']}, я создаю и обновляю сайты для небольших компаний в Ростове-на-Дону. {fact} Могу предложить понятную современную страницу для вашего бизнеса.{demo} Интересно посмотреть вариант?"
 
