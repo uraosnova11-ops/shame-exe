@@ -158,14 +158,15 @@ def search_2gis(c, query):
     token=secret_store().get('DGIS_KEY') or os.environ.get('DGIS_KEY')
     if not token: raise ValueError('Укажите DGIS_KEY')
     added=0
-    for page in range(1,6):
+    page_size=10  # 2GIS Places API permits 1..10 results per page for this key.
+    for page in range(1,26):
         params=urllib.parse.urlencode(dict(q=query+' Ростов-на-Дону',point='39.7015,47.2357',radius=20000,
-          type='branch',fields='items.full_address_name,items.rubrics,items.contact_groups,items.reviews,items.org,items.brand',page_size=50,page=page,key=token))
+          type='branch',fields='items.full_address_name,items.rubrics,items.contact_groups,items.reviews,items.org,items.brand',page_size=page_size,page=page,key=token))
         try: result=http_json('https://catalog.api.2gis.com/3.0/items?'+params)
         except urllib.error.HTTPError as e:
             if e.code not in (400,403): raise
             # Optional contact and review fields can require a separately enabled key permission.
-            params=urllib.parse.urlencode(dict(q=query+' Ростов-на-Дону',point='39.7015,47.2357',radius=20000,type='branch',fields='items.full_address_name,items.rubrics,items.org',page_size=50,page=page,key=token))
+            params=urllib.parse.urlencode(dict(q=query+' Ростов-на-Дону',point='39.7015,47.2357',radius=20000,type='branch',fields='items.full_address_name,items.rubrics,items.org',page_size=page_size,page=page,key=token))
             result=http_json('https://catalog.api.2gis.com/3.0/items?'+params)
         if result.get('meta',{}).get('code',200)!=200: raise ValueError(str(result.get('meta'))[:300])
         items=result.get('result',{}).get('items',[])
@@ -188,7 +189,7 @@ def search_2gis(c, query):
             before=c.execute('SELECT COUNT(*) n FROM companies').fetchone()['n']
             add_company(c,dict(name=it.get('name'),category=category,address=address,source='2gis',source_id=it.get('id'),map_url=f"https://2gis.ru/rostov/firm/{it.get('id')}",website=site,contacts='; '.join(contacts),telegram_public=tg,reviews=review.get('review_count'),rating=review.get('rating')))
             added+=c.execute('SELECT COUNT(*) n FROM companies').fetchone()['n']-before
-        if len(items)<50: break
+        if len(items)<page_size: break
     event(c,'search_2gis',f'{query}: +{added}')
     return added
 

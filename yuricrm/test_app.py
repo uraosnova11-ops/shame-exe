@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 os.environ['YURI_DATA_DIR'] = tempfile.mkdtemp(prefix='yuricrm-test-')
 os.environ['YURI_PORT'] = '0'
@@ -25,6 +27,17 @@ class YuriCRMTest(unittest.TestCase):
             self.assertFalse(c.execute("SELECT 1 FROM jobs WHERE kind='send'").fetchone())
     def test_mobile_access_token_created(self):
         with app.db() as c: self.assertTrue(app.settings(c).get('mobile_token'))
+    def test_2gis_page_size_and_pagination(self):
+        urls=[]
+        def fake_http(url):
+            urls.append(url)
+            page=int(parse_qs(urlparse(url).query)['page'][0])
+            count=10 if page==1 else 1
+            return {'result':{'items':[{'id':f'{page}-{i}','name':f'Пекарня {page}-{i}','full_address_name':'Ростов-на-Дону, ул. Тестовая','rubrics':[{'name':'пекарня'}]} for i in range(count)]}}
+        with patch.object(app,'secret_store',return_value={'DGIS_KEY':'test'}),patch.object(app,'http_json',side_effect=fake_http):
+            with app.db() as c: self.assertEqual(app.search_2gis(c,'пекарня'),11)
+        self.assertEqual(len(urls),2)
+        self.assertEqual([parse_qs(urlparse(u).query)['page_size'][0] for u in urls],['10','10'])
 
 if __name__ == '__main__': unittest.main()
 
