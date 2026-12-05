@@ -109,6 +109,9 @@ def queue(c, kind, cid):
         c.execute('INSERT INTO jobs(kind,company_id,created_at) VALUES(?,?,?)',(kind,cid,now()))
 def label(d): return re.sub(r'[^\w]+',' ',d.lower(),flags=re.U).strip()
 def key_name(name, address): return label(name)+'|'+label(address)
+def identity_key(name, address):
+    # Conservative match across map sources: same normalised name and city.
+    return label(name)+'|'+label(address.split(',')[0])
 
 def add_company(c, x):
     name=str(x.get('name','')).strip()[:160]; category=str(x.get('category','')).strip()[:100]
@@ -120,6 +123,10 @@ def add_company(c, x):
     if existing: return existing['id']
     duplicate=c.execute('SELECT id FROM companies WHERE lower(name)=lower(?) AND lower(address)=lower(?)',(name,address)).fetchone()
     if duplicate: return duplicate['id']
+    # Excluded organisations must not re-enter under another source link.
+    if c.execute("SELECT 1 FROM companies WHERE do_not_contact=1 AND source!='osm'").fetchone():
+        for old in c.execute("SELECT id,name,address FROM companies WHERE do_not_contact=1 AND source!='osm'"):
+            if identity_key(old['name'],old['address'])==identity_key(name,address): return old['id']
     vals=(name,category,address,source,sid,str(x.get('map_url',''))[:500],str(x.get('website',''))[:500],str(x.get('contacts',''))[:500],str(x.get('telegram_public',''))[:150],x.get('reviews'),x.get('rating'),now(),secrets.token_urlsafe(16))
     cur=c.execute('''INSERT INTO companies(name,category,address,source,source_id,map_url,website,contacts,telegram_public,reviews,rating,checked_at,code,status)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Новая')''',vals)
@@ -199,27 +206,45 @@ def screenshot(page):
         return target.exists()
     except (OSError,subprocess.SubprocessError): return False
 
-def make_message(row, s):
+def make_message(row, s, variant=None):
+    """Eight hand-written structures; no external model or fabricated business facts."""
     analysis=json.loads(row['analysis'] or '{}')
-    findings=[f['text'] for f in analysis.get('findings',[]) if f.get('type') in ('technical','observation')]
-    site_status=analysis.get('status')
-    if site_status=='checked' and findings:
-        fact='При просмотре сайта заметил: '+findings[0].rstrip('.')+'.'
-        proposal='Могу обновить страницу так, чтобы клиентам было проще разобраться в услугах и связаться с вами.'
-    elif row['website']:
-        fact='Увидел ссылку на сайт в вашей карточке, но пока не могу достоверно оценить его работу.'
-        proposal='Могу предложить аккуратное обновление страницы с понятными услугами и контактами.'
-    else:
-        fact='Не нашёл ссылку на ваш сайт в карточке компании — возможно, она размещена в другом месте.'
-        proposal='Могу сделать небольшую страницу с услугами, адресом и удобной связью.'
+    findings=[f['text'] for f in analysis.get('findings',[])
+              if analysis.get('status')=='checked' and f.get('type')=='technical']
     name=row['name']; sender=s.get('name') or 'Юрий'
+    category=(row['category'] or '').lower()
+    if re.search(r'кафе|пекар|кондитер|ресторан',category):
+        emphasis='меню, режим работы и удобный способ связаться'
+    elif re.search(r'салон|барбер|парикмах|красот',category):
+        emphasis='услуги, адрес и запись'
+    elif re.search(r'авто|ремонт|мастер|сервис',category):
+        emphasis='перечень услуг и удобный способ оставить заявку'
+    else:
+        emphasis='услуги и способы связи'
+    if findings:
+        issue=findings[0].rstrip('.')+'.'
+        focus='исправить этот момент и сделать '+emphasis+' заметнее'
+    elif analysis.get('status')=='not_found':
+        issue='После проверки карточки и дополнительного поиска не нашёл ссылку на ваш сайт.'
+        focus='сделать страницу, на которой будут понятны '+emphasis
+    elif row['website']:
+        issue='В карточке нашёл ссылку на сайт, но у меня пока нет подтверждённого вывода о его недостатках.'
+        focus='обсудить, какие задачи сейчас решает сайт'
+    else:
+        issue='В карточке не нашёл ссылку на ваш сайт; наличие сайта ещё не проверено.'
+        focus='уточнить, есть ли у вас отдельный сайт'
     variants=[
-        f'Здравствуйте! Меня зовут {sender}, занимаюсь созданием и обновлением сайтов. Обратил внимание на «{name}»: {fact} {proposal} Хотите, расскажу, как это могло бы выглядеть?',
-        f'Добрый день! Посмотрел информацию о «{name}». {fact} Я {sender}, разрабатываю сайты для бизнеса по России. {proposal} Удобно обсудить такой вариант?',
-        f'Здравствуйте! Пишу по поводу «{name}»: {fact} Я {sender}; могу помочь с созданием или обновлением сайта, чтобы нужная информация была на виду. Интересно посмотреть, что можно улучшить?',
-        f'Добрый день! Я {sender}, делаю сайты для небольших компаний. Пока изучал «{name}», заметил следующее: {fact} {proposal} Могу коротко описать идею для вашей компании?',
+        f'Здравствуйте! Я {sender}, создаю и обновляю сайты дистанционно. Посмотрел «{name}»: {issue} Могу {focus}. Хотите обсудить такой вариант?',
+        f'Добрый день! У «{name}» обратил внимание на следующее: {issue} Меня зовут {sender}. Если это актуально, предложу, как {focus}. Удобно коротко обсудить?',
+        f'Здравствуйте! Можно один вопрос о сайте «{name}»? {issue} Я {sender}, занимаюсь разработкой сайтов по России и могу {focus}. Интересно узнать подробности?',
+        f'Добрый день! Меня зовут {sender}. Изучал «{name}» и заметил: {issue} Для вашей сферы важно ясно показать {emphasis}. Могу помочь с этим. Рассказать идею?',
+        f'Здравствуйте! Пишу по поводу «{name}». {issue} Я {sender}; могу дистанционно {focus}. Было бы полезно обсудить, что стоит изменить в первую очередь?',
+        f'Добрый день! Увидел карточку «{name}» и проверил доступные сведения: {issue} Меня зовут {sender}, я делаю сайты. Могу {focus}. Хотите, предложу конкретный подход?',
+        f'Здравствуйте! Я {sender}, занимаюсь сайтами для бизнеса в разных городах. По «{name}» вижу такой момент: {issue} Предлагаю {focus}. Подскажите, интересна ли эта задача?',
+        f'Добрый день! Есть наблюдение по «{name}»: {issue} Я {sender}, создаю и обновляю сайты. Могу помочь {focus}. Можно написать вам короткое предложение?'
     ]
-    return variants[int(row['id'] or 0)%len(variants)]
+    index=(int(row['id'] or 0) if variant is None else int(variant))%len(variants)
+    return variants[index]
 
 def perform(c, job):
     cid=job['company_id']; row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
@@ -323,12 +348,13 @@ class Handler(BaseHTTPRequestHandler):
         if path!='/api/state': self.send_error(404);return
         if not self.authorized(): self.deny();return
         with db() as c:
-            companies=[dict(r) for r in c.execute("SELECT * FROM companies WHERE source!='osm' ORDER BY score DESC,id DESC LIMIT 500")]
+            companies=[dict(r) for r in c.execute("SELECT * FROM companies WHERE source!='osm' AND do_not_contact=0 ORDER BY score DESC,id DESC LIMIT 500")]
+            rejected=[dict(r) for r in c.execute("SELECT id,name,category,address,source,map_url FROM companies WHERE source!='osm' AND do_not_contact=1 ORDER BY id DESC LIMIT 500")]
             for r in companies:
                 for k in ('analysis','reasons'): r[k]=json.loads(r[k])
                 r.pop('code',None)
             s=settings(c); safe_settings={k:v for k,v in s.items() if k!='mobile_token'}
-            self.respond(dict(settings=safe_settings,companies=companies,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Поиск приостановлен: вход в аккаунт не даёт разрешения на автоматический сбор карточек Яндекс Карт или 2ГИС. Старые неподтверждённые записи OSM скрыты, но остаются в базе.'))
+            self.respond(dict(settings=safe_settings,companies=companies,rejected=rejected,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Поиск приостановлен: вход в аккаунт не даёт разрешения на автоматический сбор карточек Яндекс Карт или 2ГИС. Старые неподтверждённые записи OSM скрыты, но остаются в базе.'))
     def do_POST(self):
         try:
             if not self.authorized(): self.deny();return
@@ -347,11 +373,18 @@ class Handler(BaseHTTPRequestHandler):
                     ids=[add_company(c,r) for r in records];out={'ids':ids}
                 elif path=='/api/search':
                     raise ValueError('Поиск приостановлен: для автоматического сбора карточек Яндекс Карт или 2ГИС необходимо разрешение правообладателя; вход в аккаунт не заменяет его.')
+                elif path in ('/api/reject','/api/restore'):
+                    cid=int(x['id']); row=c.execute('SELECT id,name,address FROM companies WHERE id=? AND source!=?',(cid,'osm')).fetchone()
+                    if not row: raise ValueError('Компания не найдена')
+                    rejected=path=='/api/reject'
+                    c.execute('UPDATE companies SET do_not_contact=? WHERE id=?',(int(rejected),cid))
+                    event(c,'company_rejected' if rejected else 'company_restored',f"{cid}: {row['name']}")
+                    out={'ok':True,'id':cid,'rejected':rejected}
                 elif path=='/api/variant':
                     cid=int(x['id']); row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
                     if not row: raise ValueError('Компания не найдена')
-                    n=int(x.get('variant',0))%4
-                    body=make_message(dict(row,id=n),settings(c))
+                    n=int(x.get('variant',0))%8
+                    body=make_message(row,settings(c),n)
                     c.execute("UPDATE companies SET draft_message=?,status=CASE WHEN status='Новая' THEN 'Сообщение подготовлено' ELSE status END WHERE id=?",(body,cid))
                     out={'body':body,'variant':n}
                 elif path in ('/api/analyze','/api/demo'):
