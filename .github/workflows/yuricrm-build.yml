@@ -34,11 +34,13 @@ jobs:
               if (-not $ok) { throw 'Packaged EXE did not serve its UI' }
               if ($attempt -eq 1) {
                 Invoke-RestMethod 'http://127.0.0.1:18787/api/settings' -Method Post -ContentType 'application/json' -Body '{"target_count":7}' | Out-Null
-                $found = Invoke-RestMethod 'http://127.0.0.1:18787/api/search' -Method Post -ContentType 'application/json; charset=utf-8' -Body '{"count":1,"city":"Тверь"}' -TimeoutSec 120
-                if ($found.added -lt 1) { throw 'Real search returned no companies' }
+                $found = Invoke-RestMethod 'http://127.0.0.1:18787/api/search' -Method Post -ContentType 'application/json; charset=utf-8' -Body '{"count":4}' -TimeoutSec 150
+                if ($found.added -lt 4) { throw 'Real search returned fewer than four companies' }
                 $s = Invoke-RestMethod 'http://127.0.0.1:18787/api/state'
                 $record = $s.companies | Where-Object { $_.source -eq 'osm' } | Select-Object -First 1
                 if (-not $record.map_url.StartsWith('https://www.openstreetmap.org/')) { throw 'No direct object link' }
+                $cities = @($s.companies | Where-Object { $_.source -eq 'osm' } | ForEach-Object { $_.address.Split(',')[0] } | Select-Object -Unique)
+                if ($cities.Count -lt 2) { throw 'Automatic search did not cover multiple cities' }
                 $page = Invoke-WebRequest -Uri $record.map_url -TimeoutSec 20
                 if ($page.StatusCode -ne 200) { throw 'Object link could not be opened' }
               }

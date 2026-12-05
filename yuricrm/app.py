@@ -158,8 +158,8 @@ def overpass_items(city):
            f'nwr["craft"~"^(carpenter|electrician|plumber|painter|photographer|shoemaker)$"]({b});'
            ');out center 140;')
     payload=urllib.parse.urlencode({'data':query}).encode()
-    endpoints=('https://overpass.private.coffee/api/interpreter',
-               'https://maps.vk.com/osm/tools/overpass/api/interpreter')
+    endpoints=('https://maps.vk.com/osm/tools/overpass/api/interpreter',
+               'https://overpass.private.coffee/api/interpreter')
     for index,endpoint in enumerate(endpoints):
         req=urllib.request.Request(endpoint,data=payload,
             headers={'User-Agent':'LiniyaDesktop/1.1 (contact: https://github.com/uraosnova11-ops/shame-exe)',
@@ -178,8 +178,9 @@ def overpass_items(city):
                 if not isinstance(result,dict) or not isinstance(result.get('elements'),list):
                     raise ValueError('Неожиданный формат ответа источника')
                 return result['elements']
-        except urllib.error.HTTPError:
-            # A denial or rate limit is not an invitation to switch hosts.
+        except urllib.error.HTTPError as error:
+            # A server outage can be retried elsewhere; a denial or rate limit cannot.
+            if error.code in (502,503,504) and index<len(endpoints)-1: continue
             raise
         except (urllib.error.URLError,TimeoutError):
             if index==len(endpoints)-1: raise
@@ -199,6 +200,7 @@ def osm_candidate(element,city):
     address=city+((', '+address) if address else '')
     website=next((str(tags[k]).strip() for k in ('website','contact:website','url') if tags.get(k)), '')
     if website and not re.match(r'^https?://',website,re.I): website=''
+    if website and re.search(r'^https?://(?:www\.)?(?:vk\.com|t\.me|instagram\.com|facebook\.com|2gis\.ru|yandex\.ru)/',website,re.I): website=''
     return dict(name=name,category=category,address=address,source='osm',source_id=f'{typ}/{ident}',
                 map_url=f'https://www.openstreetmap.org/{typ}/{ident}',website=website)
 
@@ -227,6 +229,14 @@ def search_osm(c, target, city_filter='', niches_filter=''):
         candidates=[v for v in candidates if v and (not wanted or any(w in v['category'] for w in wanted))]
         # A missing website tag is a research opportunity, not proof of no website.
         candidates.sort(key=lambda v:(bool(v['website']),v['source_id']))
+        # Try distinct niches before filling remaining slots in this city.
+        seen_categories=set()
+        diverse=[];remainder=[]
+        for item in candidates:
+            if item['category'] not in seen_categories:
+                seen_categories.add(item['category']);diverse.append(item)
+            else: remainder.append(item)
+        candidates=diverse+remainder
         limit=max(2,(target+len(cities)-1)//len(cities))
         for item in candidates[:min(12,limit*3)]:
             if added>=target or added>=limit*scanned: break
@@ -322,7 +332,7 @@ def make_message(row, s):
         fact='Увидел ссылку на сайт в вашей карточке, но пока не могу достоверно оценить его работу.'
         proposal='Могу предложить аккуратное обновление страницы с понятными услугами и контактами.'
     else:
-        fact='Не нашёл ссылку на ваш сайт в доступной карточке компании; отдельно существование сайта не подтверждал.'
+        fact='Не нашёл ссылку на ваш сайт в карточке компании — возможно, она размещена в другом месте.'
         proposal='Могу сделать небольшую страницу с услугами, адресом и удобной связью.'
     name=row['name']; sender=s.get('name') or 'Юрий'
     variants=[
