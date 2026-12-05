@@ -113,6 +113,7 @@ def key_name(name, address): return label(name)+'|'+label(address)
 def add_company(c, x):
     name=str(x.get('name','')).strip()[:160]; category=str(x.get('category','')).strip()[:100]
     if not name or not category: raise ValueError('Нужны название и категория')
+    if str(x.get('source','')).lower()=='osm': raise ValueError('Импорт OpenStreetMap отключён: записи без проверки сайта не считаются подходящими клиентами')
     source=str(x.get('source','import'))[:30]; address=str(x.get('address',''))[:250]
     sid=str(x.get('source_id') or key_name(name,address))[:200]
     existing=c.execute('SELECT id FROM companies WHERE source=? AND source_id=?',(source,sid)).fetchone()
@@ -128,128 +129,8 @@ def add_company(c, x):
     score,reasons=priority(fresh,{'status':'pending','findings':[]},settings(c))
     c.execute('UPDATE companies SET score=?,reasons=? WHERE id=?',(score,json.dumps(reasons,ensure_ascii=False),cur.lastrowid))
     event(c,'company_added',f'{cur.lastrowid}: {name} ({source})')
-    if source=='osm' and x.get('website'): queue(c,'analyze',cur.lastrowid)
+    if x.get('website'): queue(c,'analyze',cur.lastrowid)
     return cur.lastrowid
-
-# OSM contributors publish local business objects under the ODbL. These
-# fixed bounding boxes avoid geocoding and keep requests small and predictable.
-OSM_CITIES=(
-    ('Тверь',(56.79,35.78,56.95,36.10)),('Калуга',(54.46,36.08,54.61,36.42)),
-    ('Рязань',(54.54,39.54,54.73,39.95)),('Владимир',(56.05,40.25,56.19,40.56)),
-    ('Тула',(54.10,37.45,54.28,37.80)),('Псков',(57.74,28.22,57.87,28.48)),
-    ('Кострома',(57.70,40.82,57.84,41.12)),('Ярославль',(57.54,39.74,57.74,40.06)),
-    ('Курск',(51.64,36.05,51.83,36.30)),('Белгород',(50.50,36.48,50.71,36.72)),
-    ('Орёл',(52.91,36.00,53.01,36.18)),('Великий Новгород',(58.48,31.20,58.60,31.40)),
-    ('Ростов-на-Дону',(47.15,39.50,47.34,39.92)),
-)
-OSM_SHOPS={'bakery':'пекарня','hairdresser':'салон красоты','beauty':'салон красоты',
-           'florist':'цветочный магазин','car_repair':'автосервис','bicycle_repair_station':'мастерская',
-           'tailor':'ателье','convenience':'магазин','dry_cleaning':'химчистка'}
-OSM_AMENITIES={'cafe':'кафе','restaurant':'кафе','car_wash':'автомойка','fast_food':'кафе'}
-OSM_CRAFTS={'carpenter':'мастерская','electrician':'электромонтаж','plumber':'ремонт',
-            'painter':'ремонт','photographer':'фотостудия','shoemaker':'мастерская'}
-
-def overpass_items(city):
-    name,bbox=city
-    b=','.join(str(v) for v in bbox)
-    query=(f'[out:json][timeout:20];('
-           f'nwr["shop"~"^(bakery|hairdresser|beauty|florist|car_repair|tailor|dry_cleaning)$"]({b});'
-           f'nwr["amenity"~"^(cafe|restaurant|car_wash)$"]({b});'
-           f'nwr["craft"~"^(carpenter|electrician|plumber|painter|photographer|shoemaker)$"]({b});'
-           ');out center 140;')
-    payload=urllib.parse.urlencode({'data':query}).encode()
-    endpoints=('https://maps.vk.com/osm/tools/overpass/api/interpreter',
-               'https://overpass.private.coffee/api/interpreter')
-    for index,endpoint in enumerate(endpoints):
-        req=urllib.request.Request(endpoint,data=payload,
-            headers={'User-Agent':'LiniyaDesktop/1.1 (contact: https://github.com/uraosnova11-ops/shame-exe)',
-                     'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'})
-        try:
-            with urllib.request.urlopen(req,timeout=25) as response:
-                raw=response.read(2_000_000)
-                try: result=json.loads(raw)
-                except json.JSONDecodeError:
-                    preview=raw[:150].decode('utf-8','replace').replace('\n',' ')
-                    if re.search(r'captcha|access.denied|blocked|rate.limit|too.many.requests',preview,re.I):
-                        raise ValueError('Источник ограничил доступ: '+preview[:90])
-                    if index==len(endpoints)-1:
-                        raise ValueError('Оба источника вернули не JSON: '+preview[:90])
-                    continue
-                if not isinstance(result,dict) or not isinstance(result.get('elements'),list):
-                    raise ValueError('Неожиданный формат ответа источника')
-                return result['elements']
-        except urllib.error.HTTPError as error:
-            # A server outage can be retried elsewhere; a denial or rate limit cannot.
-            if error.code in (502,503,504) and index<len(endpoints)-1: continue
-            raise
-        except (urllib.error.URLError,TimeoutError):
-            if index==len(endpoints)-1: raise
-
-def osm_candidate(element,city):
-    tags=element.get('tags') or {}
-    name=str(tags.get('name') or '').strip()
-    typ=element.get('type')
-    ident=element.get('id')
-    if not name or typ not in ('node','way','relation') or not isinstance(ident,int): return None
-    if any(v in tags for v in ('brand','brand:wikidata','operator:wikidata','network','ref:vatin')): return None
-    if re.search(r'(^|\W)(сеть|филиал|франшиза)(\W|$)',name,re.I): return None
-    category=(OSM_SHOPS.get(tags.get('shop')) or OSM_AMENITIES.get(tags.get('amenity'))
-              or OSM_CRAFTS.get(tags.get('craft')))
-    if not category: return None
-    address=', '.join(str(tags[k]) for k in ('addr:street','addr:housenumber') if tags.get(k))
-    address=city+((', '+address) if address else '')
-    website=next((str(tags[k]).strip() for k in ('website','contact:website','url') if tags.get(k)), '')
-    if website and not re.match(r'^https?://',website,re.I): website=''
-    if website and re.search(r'^https?://(?:www\.)?(?:vk\.com|t\.me|instagram\.com|facebook\.com|2gis\.ru|yandex\.ru)/',website,re.I): website=''
-    return dict(name=name,category=category,address=address,source='osm',source_id=f'{typ}/{ident}',
-                map_url=f'https://www.openstreetmap.org/{typ}/{ident}',website=website)
-
-def search_osm(c, target, city_filter='', niches_filter=''):
-    if not isinstance(target,int) or target<1 or target>100: raise ValueError('Укажите количество от 1 до 100')
-    cities=list(OSM_CITIES)
-    if city_filter:
-        cities=[item for item in cities if label(item[0])==label(city_filter)]
-        if not cities: raise ValueError('Город пока не поддерживается: очистите необязательный фильтр для поиска по России')
-    else:
-        offset=int(settings(c).get('search_cursor',0))%len(cities)
-        cities=cities[offset:]+cities[:offset]
-    wanted=[v.strip().lower() for v in niches_filter.split(',') if v.strip()]
-    # The public Overpass instance is shared: at most 10 requests per run.
-    added=0; errors=[]; scanned=0
-    for city in cities[:10]:
-        if added>=target or STOP.is_set(): break
-        if count(c,'osm_requests')>=80:
-            errors.append('Достигнут дневной лимит запросов к публичному источнику');break
-        bump(c,'osm_requests')
-        scanned+=1
-        try: elements=overpass_items(city)
-        except (urllib.error.URLError,TimeoutError,ValueError) as exc:
-            errors.append(f'{city[0]}: {str(exc)[:100]}');continue
-        candidates=[osm_candidate(item,city[0]) for item in elements]
-        candidates=[v for v in candidates if v and (not wanted or any(w in v['category'] for w in wanted))]
-        # A missing website tag is a research opportunity, not proof of no website.
-        candidates.sort(key=lambda v:(bool(v['website']),v['source_id']))
-        # Try distinct niches before filling remaining slots in this city.
-        seen_categories=set()
-        diverse=[];remainder=[]
-        for item in candidates:
-            if item['category'] not in seen_categories:
-                seen_categories.add(item['category']);diverse.append(item)
-            else: remainder.append(item)
-        candidates=diverse+remainder
-        limit=max(2,(target+len(cities)-1)//len(cities))
-        for item in candidates[:min(12,limit*3)]:
-            if added>=target or added>=limit*scanned: break
-            before=c.execute('SELECT COUNT(*) AS n FROM companies').fetchone()['n']
-            add_company(c,item)
-            added+=c.execute('SELECT COUNT(*) AS n FROM companies').fetchone()['n']-before
-        if not city_filter:
-            s=settings(c); s['search_cursor']=(int(s.get('search_cursor',0))+1)%len(OSM_CITIES)
-            c.execute('UPDATE settings SET body=? WHERE id=1',(json.dumps(s,ensure_ascii=False),))
-        if added<target: time.sleep(1)
-    if errors and not added: raise ValueError('Источник OpenStreetMap сейчас недоступен: '+'; '.join(errors[:2]))
-    event(c,'search_osm',f'added={added}; cities={scanned}; errors={len(errors)}')
-    return {'added':added,'scanned':scanned,'errors':errors[:3]}
 
 def safe_url(url):
     p=urllib.parse.urlparse(url if '://' in url else 'https://'+url)
@@ -267,7 +148,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def inspect_site(url):
     findings=[]; details={}
-    if not url: return {'findings':[{'type':'fact','text':'Сайт в доступных данных не указан'}], 'details':{},'status':'no_site'}
+    if not url: return {'findings':[], 'details':{},'status':'not_listed'}
     url=safe_url(url)
     start=time.monotonic()
     try:
@@ -286,14 +167,11 @@ def inspect_site(url):
         return {'findings':[{'type':'technical','text':'Не удалось открыть сайт: '+str(e)[:150]}], 'details':details,'status':'unavailable'}
 
 def priority(row, analysis, s):
-    reasons=[]; score=0
-    if not row['website']: score+=35; reasons.append('Сайт не указан: возможна полезная главная страница')
-    if row['reviews'] is not None and row['reviews']<=int(s['review_threshold']): score+=15; reasons.append(f"Отзывов {row['reviews']} (порог {s['review_threshold']}); это не указывает на возраст или выручку")
-    if analysis['status']=='unavailable': score+=25; reasons.append('Сайт недоступен при проверке')
-    for f in analysis['findings']:
-        if f['type']=='technical' and analysis['status']=='checked': score+=7; reasons.append(f['text'])
-    if re.search(r'(^|\W)(сеть|франшиза|филиал)(\W|$)',row['name'],re.I): score-=50; reasons.append('Возможно сеть: требуется проверка')
-    return max(0,score),reasons
+    # Only independently checked technical findings justify prioritising a lead.
+    # A missing website field, few reviews or an inaccessible website prove nothing.
+    reasons=[f['text'] for f in analysis.get('findings', [])
+             if analysis.get('status')=='checked' and f.get('type')=='technical']
+    return min(100, 15*len(reasons)), reasons
 
 def render_demo(row, analysis):
     name=html.escape(row['name']); cat=row['category'].lower(); addr=html.escape(row['address'])
@@ -445,12 +323,12 @@ class Handler(BaseHTTPRequestHandler):
         if path!='/api/state': self.send_error(404);return
         if not self.authorized(): self.deny();return
         with db() as c:
-            companies=[dict(r) for r in c.execute('SELECT * FROM companies ORDER BY score DESC,id DESC LIMIT 500')]
+            companies=[dict(r) for r in c.execute("SELECT * FROM companies WHERE source!='osm' ORDER BY score DESC,id DESC LIMIT 500")]
             for r in companies:
                 for k in ('analysis','reasons'): r[k]=json.loads(r[k])
                 r.pop('code',None)
             s=settings(c); safe_settings={k:v for k,v in s.items() if k!='mobile_token'}
-            self.respond(dict(settings=safe_settings,companies=companies,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Источник: OpenStreetMap / Overpass. Ссылки ведут на конкретные объекты карты. Отсутствие сайта в карточке не означает, что сайта нет. © OpenStreetMap contributors · ODbL 1.0.'))
+            self.respond(dict(settings=safe_settings,companies=companies,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Поиск приостановлен: вход в аккаунт не даёт разрешения на автоматический сбор карточек Яндекс Карт или 2ГИС. Старые неподтверждённые записи OSM скрыты, но остаются в базе.'))
     def do_POST(self):
         try:
             if not self.authorized(): self.deny();return
@@ -468,8 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(records,list) or len(records)>500: raise ValueError('Передайте массив до 500 компаний за запрос')
                     ids=[add_company(c,r) for r in records];out={'ids':ids}
                 elif path=='/api/search':
-                    result=search_osm(c,int(x.get('count',0)),str(x.get('city','')).strip(),str(x.get('niches','')).strip())
-                    out=result
+                    raise ValueError('Поиск приостановлен: для автоматического сбора карточек Яндекс Карт или 2ГИС необходимо разрешение правообладателя; вход в аккаунт не заменяет его.')
                 elif path=='/api/variant':
                     cid=int(x['id']); row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
                     if not row: raise ValueError('Компания не найдена')
@@ -499,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
                     payload=json.loads(e.read(4096)); detail=payload.get('error',{}); detail=detail.get('message','') if isinstance(detail,dict) else str(detail)
                 except Exception: detail=''
                 message=f'Сервис карт ответил HTTP {e.code}'+(f': {detail}' if detail else '. Проверьте тип ключа и права доступа к API')
-            elif isinstance(e,urllib.error.URLError): message='Нет соединения с OpenStreetMap: '+str(e.reason)[:150]
+            elif isinstance(e,urllib.error.URLError): message='Не удалось подключиться к источнику: '+str(e.reason)[:150]
             else: message=str(e) if isinstance(e,ValueError) else 'Операция не выполнена. Проверьте настройки и повторите попытку.'
             self.respond({'error':message[:400]},400)
 
