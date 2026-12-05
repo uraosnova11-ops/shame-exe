@@ -157,12 +157,21 @@ def overpass_items(city):
            f'nwr["amenity"~"^(cafe|restaurant|car_wash)$"]({b});'
            f'nwr["craft"~"^(carpenter|electrician|plumber|painter|photographer|shoemaker)$"]({b});'
            ');out center 140;')
-    req=urllib.request.Request('https://overpass-api.de/api/interpreter',
-        data=urllib.parse.urlencode({'data':query}).encode(),
-        headers={'User-Agent':'LiniyaDesktop/1.1 (contact: https://github.com/uraosnova11-ops/shame-exe)',
-                 'Content-Type':'application/x-www-form-urlencoded'})
-    with urllib.request.urlopen(req,timeout=32) as response:
-        return json.load(response).get('elements',[])
+    payload=urllib.parse.urlencode({'data':query}).encode()
+    endpoints=('https://overpass.private.coffee/api/interpreter',
+               'https://maps.vk.com/osm/tools/overpass/api/interpreter')
+    for index,endpoint in enumerate(endpoints):
+        req=urllib.request.Request(endpoint,data=payload,
+            headers={'User-Agent':'LiniyaDesktop/1.1 (contact: https://github.com/uraosnova11-ops/shame-exe)',
+                     'Content-Type':'application/x-www-form-urlencoded'})
+        try:
+            with urllib.request.urlopen(req,timeout=25) as response:
+                return json.load(response).get('elements',[])
+        except urllib.error.HTTPError:
+            # A denial or rate limit is not an invitation to switch hosts.
+            raise
+        except (urllib.error.URLError,TimeoutError):
+            if index==len(endpoints)-1: raise
 
 def osm_candidate(element,city):
     tags=element.get('tags') or {}
