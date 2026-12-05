@@ -35,5 +35,17 @@ class LiniyaTest(unittest.TestCase):
         self.assertEqual(len(set(texts)),4)
         self.assertTrue(all('не нашёл ссылку на ваш сайт' in text.lower() for text in texts))
         self.assertTrue(all('у вас нет сайта' not in text.lower() for text in texts))
+    def test_auto_search_spreads_results_between_cities(self):
+        def fake(city):
+            base=1000 if city[0]=='Тверь' else 2000
+            return [{'type':'node','id':base+i,'tags':{'name':f'Компания {city[0]} {i}','shop':'bakery' if i%2 else 'florist'}} for i in range(4)]
+        with patch.object(app,'overpass_items',side_effect=fake),patch.object(app.time,'sleep'):
+            with app.db() as c:
+                s=app.settings(c);s['search_cursor']=0
+                c.execute('UPDATE settings SET body=? WHERE id=1',(__import__('json').dumps(s),))
+                result=app.search_osm(c,4)
+                rows=c.execute("SELECT address FROM companies WHERE source='osm'").fetchall()
+        self.assertEqual(result['added'],4)
+        self.assertGreaterEqual(len({r['address'].split(',')[0] for r in rows}),2)
 
 if __name__=='__main__': unittest.main()

@@ -40,6 +40,8 @@ jobs:
                 $record = $s.companies | Where-Object { $_.source -eq 'osm' } | Select-Object -First 1
                 if (-not $record.map_url.StartsWith('https://www.openstreetmap.org/')) { throw 'No direct object link' }
                 $cities = @($s.companies | Where-Object { $_.source -eq 'osm' } | ForEach-Object { $_.address.Split(',')[0] } | Select-Object -Unique)
+                Write-Host ('Found ' + $found.added + ' entries across ' + $found.scanned + ' queried cities. Saved cities: ' + ($cities -join ', '))
+                $s.companies | Where-Object { $_.source -eq 'osm' } | Select-Object -First 6 name,address,map_url | Format-Table | Out-String | Write-Host
                 if ($cities.Count -lt 2) { throw 'Automatic search did not cover multiple cities' }
                 $page = Invoke-WebRequest -Uri $record.map_url -TimeoutSec 20
                 if ($page.StatusCode -ne 200) { throw 'Object link could not be opened' }
