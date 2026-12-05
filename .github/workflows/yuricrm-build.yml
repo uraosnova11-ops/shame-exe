@@ -1,4 +1,4 @@
-name: YuriCRM Windows EXE
+name: Линия Windows EXE
 on:
   push:
     branches: ["build/yuricrm-manual"]
@@ -15,23 +15,28 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt pyinstaller
       - run: python -m unittest -v test_app.py
-      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name YuriCRM --add-data "index.html;." --add-data "desktop.css;." --add-data "desktop.js;." launcher.py
-      - name: Smoke test
+      - run: python make_icon.py
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Liniya --icon liniya.ico --add-data "index.html;." --add-data "desktop.css;." --add-data "desktop.js;." launcher.py
+      - name: Test packaged EXE and local data persistence
         shell: pwsh
         run: |
-          $env:YURI_DATA_DIR = Join-Path $env:RUNNER_TEMP 'YuriCRM-smoke'
+          $env:YURI_DATA_DIR = Join-Path $env:RUNNER_TEMP 'Liniya-smoke'
           $env:YURI_PORT = '18787'
-          $p = Start-Process -FilePath "$PWD\dist\YuriCRM.exe" -ArgumentList '--smoke' -WindowStyle Hidden -PassThru
-          try {
-            $ok = $false
-            for ($i=0; $i -lt 60; $i++) {
-              Start-Sleep -Milliseconds 500
-              try { $s = Invoke-RestMethod 'http://127.0.0.1:18787/api/state' -TimeoutSec 2; $ok = $s.settings.name -eq 'Юрий'; if ($ok) { break } } catch { if ($p.HasExited) { break } }
-            }
-            if (-not $ok) { throw 'Bundled EXE did not serve its UI' }
-          } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          foreach ($attempt in 1..2) {
+            $p = Start-Process -FilePath "$PWD\dist\Liniya.exe" -ArgumentList '--smoke' -WindowStyle Hidden -PassThru
+            try {
+              $ok = $false
+              foreach ($i in 1..60) {
+                Start-Sleep -Milliseconds 500
+                try { $s = Invoke-RestMethod 'http://127.0.0.1:18787/api/state' -TimeoutSec 2; $ok = ($s.settings.name -eq 'Юрий' -and $s.source_status); if ($ok) { break } } catch { if ($p.HasExited) { break } }
+              }
+              if (-not $ok) { throw 'Packaged EXE did not serve its UI' }
+              if ($attempt -eq 1) { Invoke-RestMethod 'http://127.0.0.1:18787/api/settings' -Method Post -ContentType 'application/json' -Body '{"target_count":7}' | Out-Null }
+              if ($attempt -eq 2 -and $s.settings.target_count -ne 7) { throw 'Settings did not persist across EXE restart' }
+            } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: YuriCRM-Windows
-          path: yuricrm/dist/YuriCRM.exe
+          name: Liniya-Windows
+          path: yuricrm/dist/Liniya.exe
 

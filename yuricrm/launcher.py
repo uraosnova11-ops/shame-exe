@@ -1,4 +1,4 @@
-"""Native YuriCRM window. The HTTP service is private to this process."""
+"""Native Линия window. The HTTP service is private to this process."""
 import os
 from pathlib import Path
 import subprocess
@@ -40,7 +40,7 @@ def ensure_webview_runtime():
 
 def main():
     server=app.run_server()
-    thread=threading.Thread(target=server.serve_forever,name='YuriCRM-HTTP',daemon=True)
+    thread=threading.Thread(target=server.serve_forever,name='Liniya-HTTP',daemon=True)
     thread.start()
     try:
         if '--smoke' in sys.argv:
@@ -53,7 +53,7 @@ def main():
             (app.DATA/'gui-error.txt').unlink(missing_ok=True)
         import webview
         url=f'http://127.0.0.1:{server.server_address[1]}/'
-        window=webview.create_window('YuriCRM — поиск клиентов',url,width=1320,height=860,
+        window=webview.create_window('Линия — поиск клиентов',url,width=1320,height=860,
                                      min_size=(880,620),background_color='#f5f7f8',
                                      text_select=True,confirm_close=False)
         def gui_smoke():

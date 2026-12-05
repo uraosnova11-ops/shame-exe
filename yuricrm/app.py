@@ -21,7 +21,6 @@ import urllib.request
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from windows_secrets import SecretStorageError, protect, unprotect
 
 ROOT = Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
 DATA = Path(os.environ.get('YURI_DATA_DIR', str(Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'YuriCRM')))
@@ -30,23 +29,13 @@ DB = DATA / 'app.sqlite3'
 if not DB.exists() and (ROOT/'data'/'app.sqlite3').exists() and (ROOT/'data').resolve()!=DATA.resolve():
     shutil.copy2(ROOT/'data'/'app.sqlite3',DB)
     if (ROOT/'data'/'demos').exists(): shutil.copytree(ROOT/'data'/'demos',DATA/'demos',dirs_exist_ok=True)
-HOST = os.environ.get('YURI_HOST', '0.0.0.0')
+HOST = '127.0.0.1'  # Desktop UI only; never expose the database on the LAN.
 PORT = int(os.environ.get('YURI_PORT', '8787'))
 ACTIVE_PORT = PORT
 PUBLIC_URL = os.environ.get('YURI_PUBLIC_URL', '').rstrip('/')
 TZ = timezone(timedelta(hours=3))  # Moscow has used UTC+3 year-round since 2014.
 STOP = threading.Event()
-DEFAULT = dict(name='Юрий', city='Ростов-на-Дону', niches='пекарня,салон красоты,барбершоп,кафе,цветы,автосервис', districts='', review_threshold=30, demo_daily=5, demo_retention_days=30, services='Создание и обновление сайтов для малого бизнеса', portfolio='', prices='', promises='', max_analysis_per_day=30, daily_budget_rub=0, auto_search=False, yandex_storage_allowed=False, wizard_step=1, public_url='', mobile_token='')
-SECRETS_FILE = DATA/'keys.dpapi'
-
-def secret_store():
-    if not SECRETS_FILE.exists(): return {}
-    try: return json.loads(unprotect(SECRETS_FILE.read_bytes()))
-    except Exception: return {}
-def save_secrets(x):
-    tmp=SECRETS_FILE.with_suffix('.tmp');tmp.write_bytes(protect(json.dumps(x).encode()))
-    os.replace(tmp,SECRETS_FILE)
-    if secret_store()!=x: raise SecretStorageError('Ключи не удалось прочитать после сохранения в Windows')
+DEFAULT = dict(name='Юрий', city='', niches='', districts='', target_count=10, review_threshold=30, demo_daily=5, demo_retention_days=30, services='Создание и обновление сайтов для малого бизнеса', portfolio='', prices='', promises='', max_analysis_per_day=30, daily_budget_rub=0, auto_search=False, yandex_storage_allowed=False, wizard_step=1, public_url='', mobile_token='')
 def now(): return datetime.now(TZ).isoformat(timespec='seconds')
 def today(): return datetime.now(TZ).date().isoformat()
 class Connection(sqlite3.Connection):
@@ -99,6 +88,7 @@ def init():
         for obsolete in ('telegram','vk','max','test_sent','daily_limit','allowed_hours','auto'):
             merged.pop(obsolete,None)
         merged['mobile_token']=merged.get('mobile_token') or secrets.token_urlsafe(24)
+        merged['auto_search']=False
         c.execute('UPDATE settings SET body=? WHERE id=1',(json.dumps(merged,ensure_ascii=False),))
         c.execute("UPDATE companies SET status=CASE WHEN status IN ('написал','Ответил','Не подходит','Новая','Сообщение подготовлено') THEN status WHEN status IN ('отправлено','в очереди') THEN 'Написал' WHEN status IN ('получен ответ','заинтересован') THEN 'Ответил' WHEN status='отказ' THEN 'Не подходит' WHEN draft_message<>'' THEN 'Сообщение подготовлено' ELSE 'Новая' END")
         c.execute("UPDATE jobs SET state='cancelled' WHERE kind='send' AND state IN ('queued','running')")
@@ -149,76 +139,13 @@ def add_company(c, x):
     username,tg_url=telegram_contact(str(x.get('telegram_public',''))+' '+str(x.get('contacts','')))
     phone=normalized_phone(x.get('phone') or x.get('contacts'))
     evidence=str(x.get('contact_evidence') or x.get('map_url') or x.get('website') or '')[:500]
+    if phone and not evidence: raise ValueError('Для номера требуется ссылка на опубликованный источник')
     c.execute('UPDATE companies SET telegram_username=?,telegram_url=?,phone=?,contact_source=? WHERE id=?',(username,tg_url,phone,evidence,cur.lastrowid))
     fresh=c.execute('SELECT * FROM companies WHERE id=?',(cur.lastrowid,)).fetchone()
     c.execute("UPDATE companies SET draft_message=?,status='Сообщение подготовлено' WHERE id=?",(make_message(fresh,settings(c)),cur.lastrowid))
     event(c,'company_added',f'{cur.lastrowid}: {name} ({source})')
     if settings(c).get('auto_search'): queue(c,'analyze',cur.lastrowid)
     return cur.lastrowid
-
-def http_json(url, headers=None, data=None, timeout=15):
-    req=urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
-      headers={'User-Agent':'YuriCRM/0.1',**({'Content-Type':'application/json'} if data is not None else {}),**(headers or {})})
-    with urllib.request.urlopen(req,timeout=timeout) as r: return json.load(r)
-
-def search_2gis(c, query):
-    token=secret_store().get('DGIS_KEY') or os.environ.get('DGIS_KEY')
-    if not token: raise ValueError('Укажите DGIS_KEY')
-    added=0
-    page_size=10  # 2GIS Places API permits 1..10 results per page for this key.
-    for page in range(1,26):
-        params=urllib.parse.urlencode(dict(q=query+' Ростов-на-Дону',point='39.7015,47.2357',radius=20000,
-          type='branch',fields='items.full_address_name,items.rubrics,items.contact_groups,items.reviews,items.org,items.brand',page_size=page_size,page=page,key=token))
-        try: result=http_json('https://catalog.api.2gis.com/3.0/items?'+params)
-        except urllib.error.HTTPError as e:
-            if e.code not in (400,403): raise
-            # Optional contact and review fields can require a separately enabled key permission.
-            params=urllib.parse.urlencode(dict(q=query+' Ростов-на-Дону',point='39.7015,47.2357',radius=20000,type='branch',fields='items.full_address_name,items.rubrics,items.org',page_size=page_size,page=page,key=token))
-            result=http_json('https://catalog.api.2gis.com/3.0/items?'+params)
-        if result.get('meta',{}).get('code',200)!=200: raise ValueError(str(result.get('meta'))[:300])
-        items=result.get('result',{}).get('items',[])
-        for it in items:
-            if (it.get('org') or {}).get('branch_count',1)>=5: continue
-            address=it.get('full_address_name') or it.get('address_name') or ''
-            if 'ростов' not in address.lower() and it.get('full_address_name'): continue
-            districts=[d.strip().lower() for d in settings(c)['districts'].split(',') if d.strip()]
-            if districts and not any(d in address.lower() for d in districts): continue
-            contacts=[]; site=''; tg=''
-            for group in it.get('contact_groups') or []:
-                for contact in group.get('contacts') or []:
-                    value=contact.get('value',''); kind=contact.get('type','')
-                    if value: contacts.append(f'{kind}: {value}')
-                    if kind in ('website','web','site') and not site: site=value
-                    if 't.me/' in value: tg=value
-            rubrics=it.get('rubrics') or []
-            category=(rubrics[0].get('name') if rubrics else query) or query
-            review=it.get('reviews') or {}
-            before=c.execute('SELECT COUNT(*) n FROM companies').fetchone()['n']
-            add_company(c,dict(name=it.get('name'),category=category,address=address,source='2gis',source_id=it.get('id'),map_url=f"https://2gis.ru/rostov/firm/{it.get('id')}",website=site,contacts='; '.join(contacts),telegram_public=tg,reviews=review.get('review_count'),rating=review.get('rating')))
-            added+=c.execute('SELECT COUNT(*) n FROM companies').fetchone()['n']-before
-        if len(items)<page_size: break
-    event(c,'search_2gis',f'{query}: +{added}')
-    return added
-
-def search_yandex(c, query):
-    s=settings(c)
-    if not s['yandex_storage_allowed']: raise ValueError('Сохранение данных Яндекса доступно только при договорном разрешении; включите флаг после проверки лицензии')
-    token=secret_store().get('YANDEX_MAPS_KEY') or os.environ.get('YANDEX_MAPS_KEY')
-    if not token: raise ValueError('Укажите YANDEX_MAPS_KEY')
-    params=urllib.parse.urlencode(dict(text=query+' Ростов-на-Дону',type='biz',lang='ru_RU',results=50,apikey=token))
-    data=http_json('https://search-maps.yandex.ru/v1/?'+params)
-    added=0
-    for ft in data.get('features',[]):
-        m=ft.get('properties',{}).get('CompanyMetaData',{})
-        a=m.get('address','')
-        if 'ростов' not in a.lower(): continue
-        districts=[d.strip().lower() for d in s['districts'].split(',') if d.strip()]
-        if districts and not any(d in a.lower() for d in districts): continue
-        before=c.execute('SELECT COUNT(*) n FROM companies').fetchone()['n']
-        add_company(c,dict(name=m.get('name'),category=(m.get('Categories') or [{}])[0].get('name') or query,address=a,source='yandex',source_id=m.get('id'),map_url=f"https://yandex.ru/maps/org/{m.get('id')}/",website=m.get('url',''),contacts='; '.join(f"{p.get('type','phone')}: {p.get('formatted','')}" for p in m.get('Phones',[]))))
-        added+=c.execute('SELECT COUNT(*) n FROM companies').fetchone()['n']-before
-    event(c,'search_yandex',f'{query}: +{added}')
-    return added
 
 def safe_url(url):
     p=urllib.parse.urlparse(url if '://' in url else 'https://'+url)
@@ -266,7 +193,7 @@ def priority(row, analysis, s):
     if analysis['status']=='unavailable': score+=25; reasons.append('Сайт недоступен при проверке')
     for f in analysis['findings']:
         if f['type']=='technical' and analysis['status']=='checked': score+=7; reasons.append(f['text'])
-    if row['source']=='2gis' and not row['contacts']: reasons.append('Контакты не получены: для них может требоваться отдельный доступ API')
+    if not row['phone']: reasons.append('Опубликованный номер не подтверждён')
     if re.search(r'(^|\W)(сеть|франшиза|филиал)(\W|$)',row['name'],re.I): score-=50; reasons.append('Возможно сеть: требуется проверка')
     return max(0,score),reasons
 
@@ -298,13 +225,25 @@ def screenshot(page):
 
 def make_message(row, s):
     analysis=json.loads(row['analysis'] or '{}')
-    if not row['website']:
-        fact=f"В карточке компании «{row['name']}» я не нашёл ссылки на сайт."
+    findings=[f['text'] for f in analysis.get('findings',[]) if f.get('type') in ('technical','observation')]
+    site_status=analysis.get('status')
+    if site_status=='checked' and findings:
+        fact='При просмотре сайта заметил: '+findings[0].rstrip('.')+'.'
+        proposal='Могу обновить страницу так, чтобы клиентам было проще разобраться в услугах и связаться с вами.'
+    elif row['website']:
+        fact='Увидел ссылку на сайт в вашей карточке, но пока не могу достоверно оценить его работу.'
+        proposal='Могу предложить аккуратное обновление страницы с понятными услугами и контактами.'
     else:
-        technical=next((f['text'] for f in analysis.get('findings',[]) if f.get('type')=='technical'), '')
-        fact=(technical.rstrip('.')+'.') if technical else f"В карточке компании «{row['name']}» увидел ссылку на сайт."
-    demo=' Я также подготовил независимый пример страницы — могу показать его.' if row['demo_path'] else ''
-    return f"Здравствуйте! Меня зовут {s['name']}, я создаю и обновляю сайты для небольших компаний в Ростове-на-Дону. {fact} Могу предложить понятную современную страницу для вашего бизнеса.{demo} Интересно посмотреть вариант?"
+        fact='Не нашёл ссылку на ваш сайт в доступной карточке компании.'
+        proposal='Могу сделать небольшую страницу с услугами, адресом и удобной связью.'
+    name=row['name']; sender=s.get('name') or 'Юрий'
+    variants=[
+        f'Здравствуйте! Меня зовут {sender}, занимаюсь созданием и обновлением сайтов. Обратил внимание на «{name}»: {fact} {proposal} Хотите, расскажу, как это могло бы выглядеть?',
+        f'Добрый день! Посмотрел информацию о «{name}». {fact} Я {sender}, разрабатываю сайты для бизнеса по России. {proposal} Удобно обсудить такой вариант?',
+        f'Здравствуйте! Пишу по поводу «{name}»: {fact} Я {sender}; могу помочь с созданием или обновлением сайта, чтобы нужная информация была на виду. Интересно посмотреть, что можно улучшить?',
+        f'Добрый день! Я {sender}, делаю сайты для небольших компаний. Пока изучал «{name}», заметил следующее: {fact} {proposal} Могу коротко описать идею для вашей компании?',
+    ]
+    return variants[int(row['id'] or 0)%len(variants)]
 
 def perform(c, job):
     cid=job['company_id']; row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
@@ -313,10 +252,10 @@ def perform(c, job):
     if job['kind']=='analyze':
         if count(c,'analysis')>=int(s['max_analysis_per_day']): raise ValueError('Дневной лимит анализа')
         a=inspect_site(row['website']); score,reasons=priority(row,a,s)
-        phone=a['details'].get('phone') or row['phone']
+        phone=row['phone'] or a['details'].get('phone') or ''
         tg_name=a['details'].get('telegram_username') or row['telegram_username']
         tg_url=a['details'].get('telegram_url') or row['telegram_url']
-        source=a['details'].get('contact_source') or row['contact_source']
+        source=row['contact_source'] if row['phone'] else a['details'].get('contact_source') or row['contact_source']
         c.execute('UPDATE companies SET analysis=?,score=?,reasons=?,checked_at=?,phone=?,telegram_username=?,telegram_url=?,contact_source=? WHERE id=?',(json.dumps(a,ensure_ascii=False),score,json.dumps(reasons,ensure_ascii=False),now(),phone,tg_name,tg_url,source,cid))
         fresh=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
         if not fresh['draft_message']:
@@ -355,14 +294,6 @@ def discovery():
         try:
             with db() as c:
                 s=settings(c)
-                if s.get('auto_search'):
-                    for niche in [v.strip() for v in s['niches'].split(',') if v.strip()][:20]:
-                        for channel,key,fn in [('2gis','DGIS_KEY',search_2gis),('yandex','YANDEX_MAPS_KEY',search_yandex)]:
-                            if not (secret_store().get(key) or os.environ.get(key)) or (channel=='yandex' and not s['yandex_storage_allowed']): continue
-                            marker=f'search:{channel}:{niche}'
-                            if c.execute('SELECT 1 FROM counters WHERE day=? AND kind=?',(today(),marker)).fetchone(): continue
-                            try: fn(c,niche);bump(c,marker)
-                            except Exception as e: event(c,'discovery_error',f'{channel}/{niche}: {str(e)[:120]}')
                 # Removing generated pages also removes screenshots. No other data is deleted.
                 days=max(1,int(s['demo_retention_days']))
                 cutoff=time.time()-days*86400
@@ -423,36 +354,33 @@ class Handler(BaseHTTPRequestHandler):
             for r in companies:
                 for k in ('analysis','reasons'): r[k]=json.loads(r[k])
                 r.pop('code',None)
-            secrets_now=secret_store(); s=settings(c); token=s.get('mobile_token',''); safe_settings={k:v for k,v in s.items() if k!='mobile_token'}
-            mobile_url=f'http://{lan_ip()}:{ACTIVE_PORT}/?access={urllib.parse.quote(token)}' if self.is_local() else ''
-            self.respond(dict(settings=safe_settings,companies=companies,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 50')],counters={x:count(c,x) for x in ('analysis','demo')},public_url=settings(c).get('public_url') or PUBLIC_URL,mobile_url=mobile_url,integrations={x:bool(secrets_now.get(x) or os.environ.get(x)) for x in ('DGIS_KEY','YANDEX_MAPS_KEY')}))
+            s=settings(c); safe_settings={k:v for k,v in s.items() if k!='mobile_token'}
+            self.respond(dict(settings=safe_settings,companies=companies,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Для автоматического коммерческого сбора карточек Яндекса и 2ГИС нужно отдельное разрешение площадки или разрешённый источник данных. Вход в аккаунт его не заменяет.'))
     def do_POST(self):
         try:
             if not self.authorized(): self.deny();return
             x=self.read(); path=urllib.parse.urlparse(self.path).path
             with db() as c:
                 if path=='/api/integrations':
-                    secrets_now=secret_store()
-                    for k in ('DGIS_KEY','YANDEX_MAPS_KEY'):
-                        if k in x:
-                            if x[k]: secrets_now[k]=str(x[k]).strip()
-                            else: secrets_now.pop(k,None)
-                    save_secrets(secrets_now);event(c,'integrations','Обновлены ключи внешних сервисов');out={'ok':True}
+                    raise ValueError('Ввод ключей отключён. Для автоматического сбора нужен разрешённый источник данных.')
                 elif path=='/api/settings':
                     s=settings(c)
                     for k,v in x.items():
-                        if k in s and k!='mobile_token': s[k]=v
+                        if k in ('name','city','niches','target_count','review_threshold'): s[k]=v
                     c.execute('UPDATE settings SET body=? WHERE id=1',(json.dumps(s,ensure_ascii=False),));event(c,'settings','Изменены настройки');out={'ok':True}
                 elif path=='/api/import':
                     records=x.get('companies',[])
                     if not isinstance(records,list) or len(records)>500: raise ValueError('Передайте массив до 500 компаний за запрос')
                     ids=[add_company(c,r) for r in records];out={'ids':ids}
                 elif path=='/api/search':
-                    query=str(x.get('query','')).strip()[:80]; provider=x.get('provider')
-                    if not query: raise ValueError('Введите нишу')
-                    n=search_2gis(c,query) if provider=='2gis' else search_yandex(c,query) if provider=='yandex' else None
-                    if n is None: raise ValueError('Неизвестный источник')
-                    out={'added':n}
+                    raise ValueError('Автопоиск недоступен: вход в аккаунт карт не разрешает автоматический коммерческий сбор карточек. Нужен разрешённый источник с опубликованными номерами.')
+                elif path=='/api/variant':
+                    cid=int(x['id']); row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
+                    if not row: raise ValueError('Компания не найдена')
+                    n=int(x.get('variant',0))%4
+                    body=make_message(dict(row,id=n),settings(c))
+                    c.execute("UPDATE companies SET draft_message=?,status=CASE WHEN status='Новая' THEN 'Сообщение подготовлено' ELSE status END WHERE id=?",(body,cid))
+                    out={'body':body,'variant':n}
                 elif path in ('/api/analyze','/api/demo'):
                     cid=int(x['id']); row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
                     if not row: raise ValueError('Компания не найдена')

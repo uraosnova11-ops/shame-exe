@@ -1,8 +1,6 @@
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
-from urllib.parse import parse_qs, urlparse
 
 os.environ['YURI_DATA_DIR'] = tempfile.mkdtemp(prefix='yuricrm-test-')
 os.environ['YURI_PORT'] = '0'
@@ -26,19 +24,18 @@ class YuriCRMTest(unittest.TestCase):
             self.assertEqual(row['status'], 'Сообщение подготовлено')
             self.assertIn('Пекарня Тест',row['draft_message'])
             self.assertFalse(c.execute("SELECT 1 FROM jobs WHERE kind='send'").fetchone())
-    def test_mobile_access_token_created(self):
-        with app.db() as c: self.assertTrue(app.settings(c).get('mobile_token'))
-    def test_2gis_page_size_and_pagination(self):
-        urls=[]
-        def fake_http(url):
-            urls.append(url)
-            page=int(parse_qs(urlparse(url).query)['page'][0])
-            count=10 if page==1 else 1
-            return {'result':{'items':[{'id':f'{page}-{i}','name':f'Пекарня {page}-{i}','full_address_name':'Ростов-на-Дону, ул. Тестовая','rubrics':[{'name':'пекарня'}]} for i in range(count)]}}
-        with patch.object(app,'secret_store',return_value={'DGIS_KEY':'test'}),patch.object(app,'http_json',side_effect=fake_http):
-            with app.db() as c: self.assertEqual(app.search_2gis(c,'пекарня'),11)
-        self.assertEqual(len(urls),2)
-        self.assertEqual([parse_qs(urlparse(u).query)['page_size'][0] for u in urls],['10','10'])
+    def test_phone_requires_public_source(self):
+        with app.db() as c:
+            with self.assertRaisesRegex(ValueError,'ссылка'):
+                app.add_company(c,dict(name='Кафе',category='кафе',address='Пермь',source='import',source_id='third',phone='+7 928 123-45-67'))
+    def test_variants_do_not_claim_absence_or_telegram_registration(self):
+        with app.db() as c:
+            cid=app.add_company(c,dict(name='Мастерская',category='ремонт',address='Тверь',source='import',source_id='second',phone='+7 928 123-45-67',map_url='https://example.com/card'))
+            row=dict(c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone())
+            variants=[app.make_message(dict(row,id=i),app.settings(c)) for i in range(4)]
+        self.assertEqual(len(set(variants)),4)
+        self.assertTrue(all('не нашёл ссылку на ваш сайт' in text.lower() for text in variants))
+        self.assertTrue(all('Ростове-на-Дону' not in text for text in variants))
 
 if __name__ == '__main__': unittest.main()
 
