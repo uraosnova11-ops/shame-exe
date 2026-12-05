@@ -163,10 +163,21 @@ def overpass_items(city):
     for index,endpoint in enumerate(endpoints):
         req=urllib.request.Request(endpoint,data=payload,
             headers={'User-Agent':'LiniyaDesktop/1.1 (contact: https://github.com/uraosnova11-ops/shame-exe)',
-                     'Content-Type':'application/x-www-form-urlencoded'})
+                     'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'})
         try:
             with urllib.request.urlopen(req,timeout=25) as response:
-                return json.load(response).get('elements',[])
+                raw=response.read(2_000_000)
+                try: result=json.loads(raw)
+                except json.JSONDecodeError:
+                    preview=raw[:150].decode('utf-8','replace').replace('\n',' ')
+                    if re.search(r'captcha|access.denied|blocked|rate.limit|too.many.requests',preview,re.I):
+                        raise ValueError('Источник ограничил доступ: '+preview[:90])
+                    if index==len(endpoints)-1:
+                        raise ValueError('Оба источника вернули не JSON: '+preview[:90])
+                    continue
+                if not isinstance(result,dict) or not isinstance(result.get('elements'),list):
+                    raise ValueError('Неожиданный формат ответа источника')
+                return result['elements']
         except urllib.error.HTTPError:
             # A denial or rate limit is not an invitation to switch hosts.
             raise

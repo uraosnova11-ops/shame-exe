@@ -15,6 +15,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt pyinstaller
       - run: python -m unittest -v test_app.py
+      - run: python probe_sources.py
       - run: python make_icon.py
       - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Liniya --icon liniya.ico --add-data "index.html;." --add-data "desktop.css;." --add-data "desktop.js;." launcher.py
       - name: Test packaged EXE and local data persistence
