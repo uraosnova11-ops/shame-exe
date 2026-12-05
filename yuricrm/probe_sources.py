@@ -14,7 +14,7 @@ for endpoint in ('https://overpass.private.coffee/api/interpreter',
         with urllib.request.urlopen(req,timeout=18) as response:
             data=response.read(150_000)
             try: parsed=json.loads(data); description=f'JSON elements={len(parsed.get("elements",[]))}'
-            except json.JSONDecodeError: description='not JSON '+repr(data[:120])
+            except json.JSONDecodeError: description='not JSON '+repr(data[:1200])
             print(endpoint,'status=',response.status,'type=',response.headers.get('Content-Type'),description,flush=True)
     except (urllib.error.URLError,TimeoutError) as e:
         print(endpoint,type(e).__name__,str(e)[:160],flush=True)
