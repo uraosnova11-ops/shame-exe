@@ -110,20 +110,6 @@ def queue(c, kind, cid):
 def label(d): return re.sub(r'[^\w]+',' ',d.lower(),flags=re.U).strip()
 def key_name(name, address): return label(name)+'|'+label(address)
 
-def normalized_phone(value):
-    match=re.search(r'(?<!\d)(?:\+7|8)[\s()\-]*\d{3}[\s()\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)',str(value or ''))
-    if not match: return ''
-    digits=re.sub(r'\D','',match.group())
-    if len(digits)==11 and digits.startswith('8'): digits='7'+digits[1:]
-    return '+'+digits if len(digits)==11 and digits.startswith('7') else ''
-
-def telegram_contact(value):
-    text=str(value or '')
-    match=re.search(r'(?:https?://)?t\.me/([A-Za-z0-9_]{5,32})(?:[/?#]|$)',text,re.I)
-    if match: return '@'+match.group(1), 'https://t.me/'+match.group(1)
-    match=re.search(r'(?<![\w@])@([A-Za-z][A-Za-z0-9_]{4,31})(?![\w])',text)
-    return ('@'+match.group(1),'https://t.me/'+match.group(1)) if match else ('','')
-
 def add_company(c, x):
     name=str(x.get('name','')).strip()[:160]; category=str(x.get('category','')).strip()[:100]
     if not name or not category: raise ValueError('Нужны название и категория')
@@ -136,16 +122,104 @@ def add_company(c, x):
     vals=(name,category,address,source,sid,str(x.get('map_url',''))[:500],str(x.get('website',''))[:500],str(x.get('contacts',''))[:500],str(x.get('telegram_public',''))[:150],x.get('reviews'),x.get('rating'),now(),secrets.token_urlsafe(16))
     cur=c.execute('''INSERT INTO companies(name,category,address,source,source_id,map_url,website,contacts,telegram_public,reviews,rating,checked_at,code,status)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'Новая')''',vals)
-    username,tg_url=telegram_contact(str(x.get('telegram_public',''))+' '+str(x.get('contacts','')))
-    phone=normalized_phone(x.get('phone') or x.get('contacts'))
-    evidence=str(x.get('contact_evidence') or x.get('map_url') or x.get('website') or '')[:500]
-    if phone and not evidence: raise ValueError('Для номера требуется ссылка на опубликованный источник')
-    c.execute('UPDATE companies SET telegram_username=?,telegram_url=?,phone=?,contact_source=? WHERE id=?',(username,tg_url,phone,evidence,cur.lastrowid))
+    # Contacts are deliberately not collected in the discovery workflow.
     fresh=c.execute('SELECT * FROM companies WHERE id=?',(cur.lastrowid,)).fetchone()
     c.execute("UPDATE companies SET draft_message=?,status='Сообщение подготовлено' WHERE id=?",(make_message(fresh,settings(c)),cur.lastrowid))
+    score,reasons=priority(fresh,{'status':'pending','findings':[]},settings(c))
+    c.execute('UPDATE companies SET score=?,reasons=? WHERE id=?',(score,json.dumps(reasons,ensure_ascii=False),cur.lastrowid))
     event(c,'company_added',f'{cur.lastrowid}: {name} ({source})')
-    if settings(c).get('auto_search'): queue(c,'analyze',cur.lastrowid)
+    if source=='osm' and x.get('website'): queue(c,'analyze',cur.lastrowid)
     return cur.lastrowid
+
+# OSM contributors publish local business objects under the ODbL. These
+# fixed bounding boxes avoid geocoding and keep requests small and predictable.
+OSM_CITIES=(
+    ('Тверь',(56.79,35.78,56.95,36.10)),('Калуга',(54.46,36.08,54.61,36.42)),
+    ('Рязань',(54.54,39.54,54.73,39.95)),('Владимир',(56.05,40.25,56.19,40.56)),
+    ('Тула',(54.10,37.45,54.28,37.80)),('Псков',(57.74,28.22,57.87,28.48)),
+    ('Кострома',(57.70,40.82,57.84,41.12)),('Ярославль',(57.54,39.74,57.74,40.06)),
+    ('Курск',(51.64,36.05,51.83,36.30)),('Белгород',(50.50,36.48,50.71,36.72)),
+    ('Орёл',(52.91,36.00,53.01,36.18)),('Великий Новгород',(58.48,31.20,58.60,31.40)),
+    ('Ростов-на-Дону',(47.15,39.50,47.34,39.92)),
+)
+OSM_SHOPS={'bakery':'пекарня','hairdresser':'салон красоты','beauty':'салон красоты',
+           'florist':'цветочный магазин','car_repair':'автосервис','bicycle_repair_station':'мастерская',
+           'tailor':'ателье','convenience':'магазин','dry_cleaning':'химчистка'}
+OSM_AMENITIES={'cafe':'кафе','restaurant':'кафе','car_wash':'автомойка','fast_food':'кафе'}
+OSM_CRAFTS={'carpenter':'мастерская','electrician':'электромонтаж','plumber':'ремонт',
+            'painter':'ремонт','photographer':'фотостудия','shoemaker':'мастерская'}
+
+def overpass_items(city):
+    name,bbox=city
+    b=','.join(str(v) for v in bbox)
+    query=(f'[out:json][timeout:20];('
+           f'nwr["shop"~"^(bakery|hairdresser|beauty|florist|car_repair|tailor|dry_cleaning)$"]({b});'
+           f'nwr["amenity"~"^(cafe|restaurant|car_wash)$"]({b});'
+           f'nwr["craft"~"^(carpenter|electrician|plumber|painter|photographer|shoemaker)$"]({b});'
+           ');out center 140;')
+    req=urllib.request.Request('https://overpass-api.de/api/interpreter',
+        data=urllib.parse.urlencode({'data':query}).encode(),
+        headers={'User-Agent':'LiniyaDesktop/1.1 (contact: https://github.com/uraosnova11-ops/shame-exe)',
+                 'Content-Type':'application/x-www-form-urlencoded'})
+    with urllib.request.urlopen(req,timeout=32) as response:
+        return json.load(response).get('elements',[])
+
+def osm_candidate(element,city):
+    tags=element.get('tags') or {}
+    name=str(tags.get('name') or '').strip()
+    typ=element.get('type')
+    ident=element.get('id')
+    if not name or typ not in ('node','way','relation') or not isinstance(ident,int): return None
+    if any(v in tags for v in ('brand','brand:wikidata','operator:wikidata','network','ref:vatin')): return None
+    if re.search(r'(^|\W)(сеть|филиал|франшиза)(\W|$)',name,re.I): return None
+    category=(OSM_SHOPS.get(tags.get('shop')) or OSM_AMENITIES.get(tags.get('amenity'))
+              or OSM_CRAFTS.get(tags.get('craft')))
+    if not category: return None
+    address=', '.join(str(tags[k]) for k in ('addr:street','addr:housenumber') if tags.get(k))
+    address=city+((', '+address) if address else '')
+    website=next((str(tags[k]).strip() for k in ('website','contact:website','url') if tags.get(k)), '')
+    if website and not re.match(r'^https?://',website,re.I): website=''
+    return dict(name=name,category=category,address=address,source='osm',source_id=f'{typ}/{ident}',
+                map_url=f'https://www.openstreetmap.org/{typ}/{ident}',website=website)
+
+def search_osm(c, target, city_filter='', niches_filter=''):
+    if not isinstance(target,int) or target<1 or target>100: raise ValueError('Укажите количество от 1 до 100')
+    cities=list(OSM_CITIES)
+    if city_filter:
+        cities=[item for item in cities if label(item[0])==label(city_filter)]
+        if not cities: raise ValueError('Город пока не поддерживается: очистите необязательный фильтр для поиска по России')
+    else:
+        offset=int(settings(c).get('search_cursor',0))%len(cities)
+        cities=cities[offset:]+cities[:offset]
+    wanted=[v.strip().lower() for v in niches_filter.split(',') if v.strip()]
+    # The public Overpass instance is shared: at most 10 requests per run.
+    added=0; errors=[]; scanned=0
+    for city in cities[:10]:
+        if added>=target or STOP.is_set(): break
+        if count(c,'osm_requests')>=80:
+            errors.append('Достигнут дневной лимит запросов к публичному источнику');break
+        bump(c,'osm_requests')
+        scanned+=1
+        try: elements=overpass_items(city)
+        except (urllib.error.URLError,TimeoutError,ValueError) as exc:
+            errors.append(f'{city[0]}: {str(exc)[:100]}');continue
+        candidates=[osm_candidate(item,city[0]) for item in elements]
+        candidates=[v for v in candidates if v and (not wanted or any(w in v['category'] for w in wanted))]
+        # A missing website tag is a research opportunity, not proof of no website.
+        candidates.sort(key=lambda v:(bool(v['website']),v['source_id']))
+        limit=max(2,(target+len(cities)-1)//len(cities))
+        for item in candidates[:min(12,limit*3)]:
+            if added>=target or added>=limit*scanned: break
+            before=c.execute('SELECT COUNT(*) AS n FROM companies').fetchone()['n']
+            add_company(c,item)
+            added+=c.execute('SELECT COUNT(*) AS n FROM companies').fetchone()['n']-before
+        if not city_filter:
+            s=settings(c); s['search_cursor']=(int(s.get('search_cursor',0))+1)%len(OSM_CITIES)
+            c.execute('UPDATE settings SET body=? WHERE id=1',(json.dumps(s,ensure_ascii=False),))
+        if added<target: time.sleep(1)
+    if errors and not added: raise ValueError('Источник OpenStreetMap сейчас недоступен: '+'; '.join(errors[:2]))
+    event(c,'search_osm',f'added={added}; cities={scanned}; errors={len(errors)}')
+    return {'added':added,'scanned':scanned,'errors':errors[:3]}
 
 def safe_url(url):
     p=urllib.parse.urlparse(url if '://' in url else 'https://'+url)
@@ -172,15 +246,10 @@ def inspect_site(url):
             ct=r.headers.get('Content-Type',''); code=r.status
             body=r.read(400000).decode('utf-8','replace') if 'html' in ct.lower() else ''
             details={'http_status':code,'response_seconds':round(time.monotonic()-start,2),'content_type':ct,'final_url':r.url}
-            details['phone']=normalized_phone(body)
-            tg_name,tg_url=telegram_contact(body)
-            details['telegram_username']=tg_name
-            details['telegram_url']=tg_url
-            if details['phone'] or tg_url: details['contact_source']=r.url
         if not body: findings.append({'type':'technical','text':'Ответ сайта не содержит HTML'})
         if body and not re.search(r'<meta[^>]+name=["\']viewport',body,re.I): findings.append({'type':'technical','text':'Не найден meta viewport: адаптивность требует ручной проверки'})
         if body and not re.search(r'<title\b[^>]*>\s*\S',body,re.I): findings.append({'type':'technical','text':'Не найден заполненный заголовок страницы'})
-        if body and not re.search(r'(tel:|t\.me/)',body,re.I): findings.append({'type':'observation','text':'На первой странице не найдены ссылки на телефон или Telegram'})
+        if body and not re.search(r'(<nav\b|href=["\']#|<a\b)',body,re.I): findings.append({'type':'observation','text':'На первой странице не обнаружены ссылки навигации'})
         if details['response_seconds']>4: findings.append({'type':'technical','text':f"Ответ сервера занял {details['response_seconds']} с (один замер, не оценка Core Web Vitals)"})
         return {'findings':findings,'details':details,'status':'checked'}
     except Exception as e:
@@ -193,7 +262,6 @@ def priority(row, analysis, s):
     if analysis['status']=='unavailable': score+=25; reasons.append('Сайт недоступен при проверке')
     for f in analysis['findings']:
         if f['type']=='technical' and analysis['status']=='checked': score+=7; reasons.append(f['text'])
-    if not row['phone']: reasons.append('Опубликованный номер не подтверждён')
     if re.search(r'(^|\W)(сеть|франшиза|филиал)(\W|$)',row['name'],re.I): score-=50; reasons.append('Возможно сеть: требуется проверка')
     return max(0,score),reasons
 
@@ -234,7 +302,7 @@ def make_message(row, s):
         fact='Увидел ссылку на сайт в вашей карточке, но пока не могу достоверно оценить его работу.'
         proposal='Могу предложить аккуратное обновление страницы с понятными услугами и контактами.'
     else:
-        fact='Не нашёл ссылку на ваш сайт в доступной карточке компании.'
+        fact='Не нашёл ссылку на ваш сайт в доступной карточке компании; отдельно существование сайта не подтверждал.'
         proposal='Могу сделать небольшую страницу с услугами, адресом и удобной связью.'
     name=row['name']; sender=s.get('name') or 'Юрий'
     variants=[
@@ -251,14 +319,11 @@ def perform(c, job):
     s=settings(c)
     if job['kind']=='analyze':
         if count(c,'analysis')>=int(s['max_analysis_per_day']): raise ValueError('Дневной лимит анализа')
+        replace_draft=row['draft_message']==make_message(row,s)
         a=inspect_site(row['website']); score,reasons=priority(row,a,s)
-        phone=row['phone'] or a['details'].get('phone') or ''
-        tg_name=a['details'].get('telegram_username') or row['telegram_username']
-        tg_url=a['details'].get('telegram_url') or row['telegram_url']
-        source=row['contact_source'] if row['phone'] else a['details'].get('contact_source') or row['contact_source']
-        c.execute('UPDATE companies SET analysis=?,score=?,reasons=?,checked_at=?,phone=?,telegram_username=?,telegram_url=?,contact_source=? WHERE id=?',(json.dumps(a,ensure_ascii=False),score,json.dumps(reasons,ensure_ascii=False),now(),phone,tg_name,tg_url,source,cid))
+        c.execute('UPDATE companies SET analysis=?,score=?,reasons=?,checked_at=? WHERE id=?',(json.dumps(a,ensure_ascii=False),score,json.dumps(reasons,ensure_ascii=False),now(),cid))
         fresh=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
-        if not fresh['draft_message']:
+        if not fresh['draft_message'] or replace_draft:
             draft=make_message(fresh,s)
             c.execute("UPDATE companies SET draft_message=?,status='Сообщение подготовлено' WHERE id=?",(draft,cid))
         bump(c,'analysis'); event(c,'analyzed',f'{cid}: {score}')
@@ -355,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ('analysis','reasons'): r[k]=json.loads(r[k])
                 r.pop('code',None)
             s=settings(c); safe_settings={k:v for k,v in s.items() if k!='mobile_token'}
-            self.respond(dict(settings=safe_settings,companies=companies,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Для автоматического коммерческого сбора карточек Яндекса и 2ГИС нужно отдельное разрешение площадки или разрешённый источник данных. Вход в аккаунт его не заменяет.'))
+            self.respond(dict(settings=safe_settings,companies=companies,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Источник: OpenStreetMap / Overpass. Ссылки ведут на конкретные объекты карты. Отсутствие сайта в карточке не означает, что сайта нет. © OpenStreetMap contributors · ODbL 1.0.'))
     def do_POST(self):
         try:
             if not self.authorized(): self.deny();return
@@ -373,7 +438,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(records,list) or len(records)>500: raise ValueError('Передайте массив до 500 компаний за запрос')
                     ids=[add_company(c,r) for r in records];out={'ids':ids}
                 elif path=='/api/search':
-                    raise ValueError('Автопоиск недоступен: вход в аккаунт карт не разрешает автоматический коммерческий сбор карточек. Нужен разрешённый источник с опубликованными номерами.')
+                    result=search_osm(c,int(x.get('count',0)),str(x.get('city','')).strip(),str(x.get('niches','')).strip())
+                    out=result
                 elif path=='/api/variant':
                     cid=int(x['id']); row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
                     if not row: raise ValueError('Компания не найдена')
@@ -386,16 +452,6 @@ class Handler(BaseHTTPRequestHandler):
                     if not row: raise ValueError('Компания не найдена')
                     queue(c,'analyze' if path=='/api/analyze' else 'demo',cid)
                     out={'ok':True}
-                elif path=='/api/contact':
-                    cid=int(x['id']); row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
-                    if not row: raise ValueError('Компания не найдена')
-                    username,tg_url=telegram_contact(str(x.get('telegram','')).strip())
-                    phone=normalized_phone(x.get('phone',''))
-                    evidence=str(x.get('evidence','')).strip()
-                    if not (username or phone): raise ValueError('Укажите Telegram username/ссылку или опубликованный номер')
-                    if len(evidence)<8: raise ValueError('Укажите ссылку на карточку или официальный сайт — источник контакта')
-                    c.execute('UPDATE companies SET telegram_username=?,telegram_url=?,phone=?,contact_source=? WHERE id=?',(username,tg_url,phone,evidence[:500],cid))
-                    event(c,'contact_saved',str(cid));out={'ok':True}
                 elif path=='/api/message':
                     cid=int(x['id']); body=str(x.get('body','')).strip()
                     if not body: raise ValueError('Сообщение не может быть пустым')
@@ -413,8 +469,8 @@ class Handler(BaseHTTPRequestHandler):
                     payload=json.loads(e.read(4096)); detail=payload.get('error',{}); detail=detail.get('message','') if isinstance(detail,dict) else str(detail)
                 except Exception: detail=''
                 message=f'Сервис карт ответил HTTP {e.code}'+(f': {detail}' if detail else '. Проверьте тип ключа и права доступа к API')
-            elif isinstance(e,urllib.error.URLError): message='Нет соединения с сервисом карт: '+str(e.reason)[:150]
-            else: message=str(e) if isinstance(e,(ValueError,SecretStorageError)) else 'Операция не выполнена. Проверьте настройки и повторите попытку.'
+            elif isinstance(e,urllib.error.URLError): message='Нет соединения с OpenStreetMap: '+str(e.reason)[:150]
+            else: message=str(e) if isinstance(e,ValueError) else 'Операция не выполнена. Проверьте настройки и повторите попытку.'
             self.respond({'error':message[:400]},400)
 
 def run_server():
@@ -431,6 +487,7 @@ if __name__=='__main__':
     print(f'Юрий CRM: http://{HOST}:{PORT}',flush=True)
     try: server.serve_forever()
     finally: STOP.set();server.server_close()
+
 
 
 

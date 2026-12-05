@@ -31,8 +31,20 @@ jobs:
                 try { $s = Invoke-RestMethod 'http://127.0.0.1:18787/api/state' -TimeoutSec 2; $ok = ($s.settings.name -eq 'Юрий' -and $s.source_status); if ($ok) { break } } catch { if ($p.HasExited) { break } }
               }
               if (-not $ok) { throw 'Packaged EXE did not serve its UI' }
-              if ($attempt -eq 1) { Invoke-RestMethod 'http://127.0.0.1:18787/api/settings' -Method Post -ContentType 'application/json' -Body '{"target_count":7}' | Out-Null }
-              if ($attempt -eq 2 -and $s.settings.target_count -ne 7) { throw 'Settings did not persist across EXE restart' }
+              if ($attempt -eq 1) {
+                Invoke-RestMethod 'http://127.0.0.1:18787/api/settings' -Method Post -ContentType 'application/json' -Body '{"target_count":7}' | Out-Null
+                $found = Invoke-RestMethod 'http://127.0.0.1:18787/api/search' -Method Post -ContentType 'application/json; charset=utf-8' -Body '{"count":1,"city":"Тверь"}' -TimeoutSec 120
+                if ($found.added -lt 1) { throw 'Real search returned no companies' }
+                $s = Invoke-RestMethod 'http://127.0.0.1:18787/api/state'
+                $record = $s.companies | Where-Object { $_.source -eq 'osm' } | Select-Object -First 1
+                if (-not $record.map_url.StartsWith('https://www.openstreetmap.org/')) { throw 'No direct object link' }
+                $page = Invoke-WebRequest -Uri $record.map_url -TimeoutSec 20
+                if ($page.StatusCode -ne 200) { throw 'Object link could not be opened' }
+              }
+              if ($attempt -eq 2) {
+                if ($s.settings.target_count -ne 7) { throw 'Settings did not persist across EXE restart' }
+                if (-not ($s.companies | Where-Object { $_.source -eq 'osm' -and $_.map_url -eq $record.map_url })) { throw 'Real search result did not persist' }
+              }
             } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
           }
       - name: Capture actual application window
@@ -57,4 +69,5 @@ jobs:
         with:
           name: Liniya-Windows
           path: yuricrm/dist/Liniya.exe
+
 
