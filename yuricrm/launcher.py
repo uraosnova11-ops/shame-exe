@@ -49,7 +49,7 @@ def main():
         ensure_webview_runtime()
         if '--gui-smoke' in sys.argv:
             (app.DATA/'gui-smoke-ok.txt').unlink(missing_ok=True)
-            (app.DATA/'YuriCRM-window.png').unlink(missing_ok=True)
+            (app.DATA/'Liniya-window.png').unlink(missing_ok=True)
             (app.DATA/'gui-error.txt').unlink(missing_ok=True)
         import webview
         url=f'http://127.0.0.1:{server.server_address[1]}/'
@@ -94,7 +94,7 @@ def main():
                 if not tasks or not tasks[0].Wait(15000): raise RuntimeError('Не удалось снять изображение встроенного окна')
                 png=bytes(stream.ToArray())
                 if not png.startswith(b'\x89PNG') or len(png)<10000: raise RuntimeError('Встроенное окно вернуло пустой снимок')
-                (app.DATA/'YuriCRM-window.png').write_bytes(png)
+                (app.DATA/'Liniya-window.png').write_bytes(png)
                 (app.DATA/'gui-smoke-ok.txt').write_text('Встроенное окно и интерфейс открыты',encoding='utf-8')
                 exit_code=0
                 time.sleep(2)
@@ -130,8 +130,8 @@ if __name__=='__main__':
         if '--smoke' not in sys.argv and '--gui-smoke' not in sys.argv:
             import ctypes
             ctypes.windll.user32.MessageBoxW(None,
-                'Не удалось открыть окно YuriCRM. Проверьте, что Microsoft Edge WebView2 установлен, и повторите запуск. Подробности: %LOCALAPPDATA%\\YuriCRM\\startup-error.txt',
-                'YuriCRM — ошибка запуска',0x10)
+                'Не удалось открыть окно Линия. Проверьте, что Microsoft Edge WebView2 установлен, и повторите запуск. Подробности: %LOCALAPPDATA%\\YuriCRM\\startup-error.txt',
+                'Линия — ошибка запуска',0x10)
         sys.exit(1)
 
 
