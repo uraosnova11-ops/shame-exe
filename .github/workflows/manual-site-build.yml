@@ -22,14 +22,28 @@ jobs:
         shell: pwsh
         run: |
           $env:YURI_DATA_DIR = Join-Path $env:RUNNER_TEMP 'Liniya-manual-smoke'
-          $p = Start-Process -FilePath "$PWD\dist\Liniya.exe" -ArgumentList '--gui-smoke' -WindowStyle Hidden -PassThru
-          if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw 'Native app timed out' }
-          if ($p.ExitCode -ne 0) {
-            Get-Content (Join-Path $env:YURI_DATA_DIR 'gui-error.txt') -ErrorAction SilentlyContinue
-            throw 'Native app test failed'
+          foreach ($attempt in 1..2) {
+            $p = Start-Process -FilePath "$PWD\dist\Liniya.exe" -ArgumentList '--gui-smoke' -WindowStyle Hidden -PassThru
+            if (-not $p.WaitForExit(150000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              Get-Content (Join-Path $env:YURI_DATA_DIR 'gui-phase.txt') -ErrorAction SilentlyContinue
+              throw 'Native app timed out'
+            }
+            if ($p.ExitCode -ne 0) {
+              Get-Content (Join-Path $env:YURI_DATA_DIR 'gui-error.txt') -ErrorAction SilentlyContinue
+              throw "Native app test failed on launch $attempt"
+            }
           }
           if (-not (Test-Path (Join-Path $env:YURI_DATA_DIR 'gui-smoke-ok.txt'))) { throw 'Missing native window marker' }
           if (-not (Test-Path (Join-Path $env:YURI_DATA_DIR 'evidence\1-desktop.png'))) { throw 'Missing website evidence' }
+          @'
+          import json, os, sqlite3
+          db = sqlite3.connect(os.path.join(os.environ['YURI_DATA_DIR'], 'app.sqlite3'))
+          rows = db.execute("SELECT id, analysis, draft_message FROM companies WHERE source='user_site'").fetchall()
+          assert len(rows) == 1, f'duplicate on restart: {len(rows)}'
+          assert json.loads(rows[0][1])['details'].get('screenshot')
+          assert '�����᪠�' in rows[0][2]
+          '@ | python -
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -41,3 +55,4 @@ jobs:
         with:
           name: Liniya-manual-Windows
           path: yuricrm/dist/Liniya.exe
+
