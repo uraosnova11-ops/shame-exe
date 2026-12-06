@@ -36,6 +36,27 @@ PUBLIC_URL = os.environ.get('YURI_PUBLIC_URL', '').rstrip('/')
 TZ = timezone(timedelta(hours=3))  # Moscow has used UTC+3 year-round since 2014.
 STOP = threading.Event()
 DEFAULT = dict(name='Юрий', city='', niches='', districts='', target_count=10, review_threshold=30, demo_daily=5, demo_retention_days=30, services='Создание и обновление сайтов для малого бизнеса', portfolio='', prices='', promises='', max_analysis_per_day=30, daily_budget_rub=0, auto_search=False, yandex_storage_allowed=False, wizard_step=1, public_url='', mobile_token='')
+SEARCH_STATE = {'running': False, 'viewed': 0, 'checked': 0, 'matched': 0, 'requested': 0, 'queries': 0, 'message': ''}
+SEARCH_LOCK = threading.Lock()
+SEARCH_CANCEL = threading.Event()
+TAVILY_KEY_FILE = DATA/'tavily-key.dpapi'
+
+def tavily_key():
+    # The key never enters the database, HTTP state, event log or application bundle.
+    if os.environ.get('LINIYA_TAVILY_KEY'): return os.environ['LINIYA_TAVILY_KEY']
+    if not TAVILY_KEY_FILE.exists(): return ''
+    from windows_secrets import unprotect
+    return unprotect(TAVILY_KEY_FILE.read_bytes()).decode('utf-8')
+
+def save_tavily_key(value):
+    value=str(value).strip()
+    if not value:
+        TAVILY_KEY_FILE.unlink(missing_ok=True)
+        return
+    if not re.fullmatch(r'tvly-[\w-]{15,}',value): raise ValueError('Неверный формат ключа Tavily')
+    from windows_secrets import protect
+    TAVILY_KEY_FILE.write_bytes(protect(value.encode('utf-8')))
+
 def now(): return datetime.now(TZ).isoformat(timespec='seconds')
 def today(): return datetime.now(TZ).date().isoformat()
 class Connection(sqlite3.Connection):
@@ -246,9 +267,9 @@ def screenshot(page):
         return target.exists()
     except (OSError,subprocess.SubprocessError): return False
 
-def make_message(row, s, variant=None):
+def make_message(row, s, variant=None, report=None):
     """Eight hand-written structures; no external model or fabricated business facts."""
-    analysis=json.loads(row['analysis'] or '{}')
+    analysis=report if report is not None else json.loads(row['analysis'] or '{}')
     findings=[f['text'] for f in analysis.get('findings',[])
               if analysis.get('status')=='checked' and f.get('type')=='technical']
     name=row['name']; sender=s.get('name') or 'Юрий'
@@ -285,6 +306,9 @@ def make_message(row, s, variant=None):
     ]
     index=(int(row['id'] or 0) if variant is None else int(variant))%len(variants)
     return variants[index]
+
+def make_message_from_report(row, report, s):
+    return make_message(row,s,report=report)
 
 def perform(c, job):
     cid=job['company_id']; row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
@@ -399,14 +423,15 @@ class Handler(BaseHTTPRequestHandler):
                 for k in ('analysis','reasons'): r[k]=json.loads(r[k])
                 r.pop('code',None)
             s=settings(c); safe_settings={k:v for k,v in s.items() if k!='mobile_token'}
-            self.respond(dict(settings=safe_settings,companies=companies,rejected=rejected,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],source_status='Поиск приостановлен: вход в аккаунт не даёт разрешения на автоматический сбор карточек Яндекс Карт или 2ГИС. Старые неподтверждённые записи OSM скрыты, но остаются в базе.'))
+            self.respond(dict(settings=safe_settings,companies=companies,rejected=rejected,jobs=[dict(r) for r in c.execute("SELECT * FROM jobs WHERE kind!='send' ORDER BY id DESC LIMIT 100")],search=dict(SEARCH_STATE),tavily_connected=bool(tavily_key()),source_status='Tavily Search · бесплатный план Researcher, 1000 кредитов в месяц. Только официальные сайты с подтверждёнными техническими проблемами. Количество подходящих результатов не гарантируется.'))
     def do_POST(self):
         try:
             if not self.authorized(): self.deny();return
             x=self.read(); path=urllib.parse.urlparse(self.path).path
             with db() as c:
                 if path=='/api/integrations':
-                    raise ValueError('Ввод ключей отключён. Для автоматического сбора нужен разрешённый источник данных.')
+                    save_tavily_key(x.get('tavily_key',''))
+                    out={'ok':True,'connected':bool(tavily_key())}
                 elif path=='/api/settings':
                     s=settings(c)
                     for k,v in x.items():
@@ -417,7 +442,20 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(records,list) or len(records)>500: raise ValueError('Передайте массив до 500 компаний за запрос')
                     ids=[add_company(c,r) for r in records];out={'ids':ids}
                 elif path=='/api/search':
-                    raise ValueError('Поиск приостановлен: для автоматического сбора карточек Яндекс Карт или 2ГИС необходимо разрешение правообладателя; вход в аккаунт не заменяет его.')
+                    target=int(x.get('count',0))
+                    if not 1<=target<=100: raise ValueError('Укажите от 1 до 100 компаний')
+                    key=tavily_key()
+                    if not key: raise ValueError('Добавьте бесплатный ключ Tavily в настройках приложения')
+                    with SEARCH_LOCK:
+                        if SEARCH_STATE['running']: raise ValueError('Поиск уже выполняется')
+                        SEARCH_CANCEL.clear()
+                        SEARCH_STATE.update(running=True,viewed=0,checked=0,matched=0,requested=target,queries=0,message='Поиск сайтов компаний…')
+                    from discovery_tavily import search_companies
+                    threading.Thread(target=search_companies,args=(key,target,str(x.get('city','')),str(x.get('niches',''))),daemon=True).start()
+                    out={'ok':True,'running':True}
+                elif path=='/api/stop-search':
+                    SEARCH_CANCEL.set()
+                    out={'ok':True}
                 elif path in ('/api/reject','/api/restore'):
                     cid=int(x['id']); row=c.execute('SELECT id,name,address FROM companies WHERE id=? AND source!=?',(cid,'osm')).fetchone()
                     if not row: raise ValueError('Компания не найдена')
