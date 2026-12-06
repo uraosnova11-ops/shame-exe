@@ -3,3 +3,4 @@
 
 
 .company-row{display:flex;align-items:center;gap:8px;padding:3px 8px}.company-row .company{flex:1;min-width:0}.reject{flex:none;width:38px;height:38px;border:1px solid #e1e9e5;background:#fff;color:#6b7980;border-radius:12px;font-size:26px;line-height:1}.reject:hover{background:#ffefeb;color:#ad453c;border-color:#e7afa8}.rejected-row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:12px 0;padding:12px;background:#f5f7f5;border-radius:12px}#toast button{margin-left:12px;background:#fff;color:#315b50;border:0;border-radius:7px;padding:4px 10px}
+.manual-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:20px 0}.manual-grid label{display:block;color:#546a70;font-size:13px}.manual-grid input{display:block;width:100%;margin-top:7px}.page[data-page="analysis"]>.paper{margin-bottom:20px}@media(max-width:700px){.manual-grid{grid-template-columns:1fr}}

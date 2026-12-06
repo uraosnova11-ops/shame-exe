@@ -1,0 +1,43 @@
+name: Liniya manual site Windows
+on:
+  push:
+    branches: ["fix/manual-site-review"]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: yuricrm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - run: python -m unittest -v test_app.py
+      - run: python make_icon.py
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name Liniya --icon liniya.ico --add-data "index.html;." --add-data "desktop.css;." --add-data "desktop.js;." launcher.py
+      - name: Test real website in packaged native window
+        shell: pwsh
+        run: |
+          $env:YURI_DATA_DIR = Join-Path $env:RUNNER_TEMP 'Liniya-manual-smoke'
+          $p = Start-Process -FilePath "$PWD\dist\Liniya.exe" -ArgumentList '--gui-smoke' -WindowStyle Hidden -PassThru
+          if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw 'Native app timed out' }
+          if ($p.ExitCode -ne 0) {
+            Get-Content (Join-Path $env:YURI_DATA_DIR 'gui-error.txt') -ErrorAction SilentlyContinue
+            throw 'Native app test failed'
+          }
+          if (-not (Test-Path (Join-Path $env:YURI_DATA_DIR 'gui-smoke-ok.txt'))) { throw 'Missing native window marker' }
+          if (-not (Test-Path (Join-Path $env:YURI_DATA_DIR 'evidence\1-desktop.png'))) { throw 'Missing website evidence' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Liniya-test-window
+          path: ${{ runner.temp }}/Liniya-manual-smoke/Liniya-window.png
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: Liniya-manual-Windows
+          path: yuricrm/dist/Liniya.exe

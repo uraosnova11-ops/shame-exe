@@ -136,7 +136,7 @@ def add_company(c, x):
     score,reasons=priority(fresh,{'status':'pending','findings':[]},settings(c))
     c.execute('UPDATE companies SET score=?,reasons=? WHERE id=?',(score,json.dumps(reasons,ensure_ascii=False),cur.lastrowid))
     event(c,'company_added',f'{cur.lastrowid}: {name} ({source})')
-    if x.get('website'): queue(c,'analyze',cur.lastrowid)
+    if x.get('website') and source!='user_site': queue(c,'analyze',cur.lastrowid)
     return cur.lastrowid
 
 def safe_url(url):
@@ -179,6 +179,46 @@ def priority(row, analysis, s):
     reasons=[f['text'] for f in analysis.get('findings', [])
              if analysis.get('status')=='checked' and f.get('type')=='technical']
     return min(100, 15*len(reasons)), reasons
+
+def save_manual_site(c, name, city, category, url, evidence=None, observations=None):
+    """Store a report about a site explicitly opened by the user, not map data."""
+    name=name.strip(); city=city.strip(); category=category.strip()
+    if not name or not city or not category:
+        raise ValueError('Укажите название компании, город и нишу')
+    url=safe_url(url)
+    report=inspect_site(url)
+    # A single slow request or missing metadata is not proof of a usability defect.
+    report['findings']=[f for f in report['findings'] if not any(t in f['text'] for t in
+        ('Ответ сервера занял','Не найден meta viewport','На первой странице не обнаружены ссылки'))]
+    if report['status']=='checked' and observations:
+        report['details']['browser']=observations
+        if observations.get('url', '').startswith(('http://','https://')):
+            report['details']['final_url']=observations['url']
+        if observations.get('services_missing') and observations.get('services_missing_mobile'):
+            report['findings'].append({'type':'technical','text':'На проверенной странице нет перечня услуг и цен; посетителю приходится переходить в запись за подробностями. Проверено на компьютере и телефоне.'})
+        if observations.get('mobile_overflow'):
+            report['findings'].append({'type':'technical','text':f"На мобильном экране шириной {observations.get('mobile_width')} px содержимое выходит за правый край (ширина страницы {observations.get('mobile_scroll_width')} px)."})
+    if evidence:
+        report['details']['screenshots']=evidence
+    if report['status']!='checked':
+        raise ValueError('Сайт не удалось проверить; результат не добавлен')
+    cid=add_company(c,dict(name=name,category=category,address=city,
+        source='user_site',source_id=key_name(name,city),website=url))
+    row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
+    if row['do_not_contact']:
+        return {'id':cid,'rejected':True,'score':0}
+    c.execute("UPDATE jobs SET state='cancelled' WHERE company_id=? AND kind='analyze' AND state='queued'",(cid,))
+    c.execute('UPDATE companies SET website=? WHERE id=?',(url,cid))
+    row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
+    old_draft=row['draft_message']
+    replace_draft=not old_draft or old_draft==make_message(row,settings(c))
+    score,reasons=priority(row,report,settings(c))
+    c.execute('UPDATE companies SET analysis=?,score=?,reasons=?,checked_at=? WHERE id=?',
+              (json.dumps(report,ensure_ascii=False),score,json.dumps(reasons,ensure_ascii=False),now(),cid))
+    row=c.execute('SELECT * FROM companies WHERE id=?',(cid,)).fetchone()
+    if score and replace_draft:
+        c.execute('UPDATE companies SET draft_message=? WHERE id=?',(make_message(row,settings(c)),cid))
+    return {'id':cid,'score':score,'rejected':False,'findings':reasons}
 
 def render_demo(row, analysis):
     name=html.escape(row['name']); cat=row['category'].lower(); addr=html.escape(row['address'])
@@ -329,6 +369,11 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b'{}')
     def do_GET(self):
         path=urllib.parse.urlparse(self.path).path
+        if path.startswith('/evidence/') and re.fullmatch(r'/evidence/\d+-desktop\.png',path):
+            if not self.authorized(): self.deny();return
+            file=DATA/path.lstrip('/')
+            if not file.exists(): self.send_error(404);return
+            data=file.read_bytes();self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
         if path in ('/desktop.css','/desktop.js'):
             name=path[1:]
             data=(ROOT/name).read_bytes()

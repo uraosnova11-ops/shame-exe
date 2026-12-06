@@ -6,11 +6,92 @@ import sys
 import threading
 import time
 import traceback
+import json
+import urllib.parse
+import shutil
 
 if '--smoke' not in sys.argv:
     os.environ.setdefault('YURI_PORT','0')
 
 import app
+
+
+class SiteBridge:
+    """One visible, user-controlled browser; inspect its current website only."""
+    def __init__(self):
+        self.browser = None
+
+    def open_browser(self):
+        if self.browser is None:
+            import webview
+            self.browser = webview.create_window('Линия — браузер', 'https://yandex.ru/maps/',
+                                                 width=1050, height=800, min_size=(390,600))
+        return {'ok': True}
+
+    def open_website(self, url):
+        url=app.safe_url(str(url).strip())
+        if self.browser is None:
+            self.open_browser()
+        self.browser.load_url(url)
+        return {'ok': True}
+
+    def logout(self):
+        # Remove the dedicated WebView2 profile on the next launch, after all handles close.
+        (app.DATA/'clear-browser-profile').write_text('1',encoding='ascii')
+        if self.browser:
+            self.browser.destroy()
+            self.browser=None
+        return {'ok':True,'restart_required':True}
+
+    def analyze_current(self, name, city, category):
+        if not self.browser:
+            raise ValueError('Откройте сайт в браузере приложения')
+        script=r"""(() => {
+          const visible=e=>e.getBoundingClientRect().width>0;
+          const links=[...document.querySelectorAll('a[href]')].filter(visible);
+          const descriptions=[...document.querySelectorAll('h2,h3,main p,article,section,[itemprop="price"]')].map(e=>e.innerText).join(' ');
+          return {url:location.href,title:document.title,width:innerWidth,
+            scroll_width:document.documentElement.scrollWidth,
+            services_missing:(document.body?.innerText||'').length<500 && !/(услуги|стоимость|прайс|цены|стрижка|окрашивание|ремонт|меню|₽)/i.test(descriptions),
+            contact_links:links.filter(a=>/^(tel:|mailto:)/.test(a.href)).length,
+            visible_links:links.length,text_length:(document.body?.innerText||'').length};
+        })()"""
+        desktop=self.browser.evaluate_js(script)
+        url=str(desktop.get('url',''))
+        host=urllib.parse.urlparse(url).hostname or ''
+        if not url.startswith(('https://','http://')) or host in ('yandex.ru','2gis.ru') or host.endswith(('.yandex.ru','.2gis.ru')):
+            raise ValueError('Сначала перейдите на официальный сайт компании')
+        width,height=self.browser.width,self.browser.height
+        try:
+            self.browser.resize(390,844)
+            mobile=self.browser.evaluate_js(script)
+        finally:
+            self.browser.resize(width,height)
+        observations={**desktop,'services_missing_mobile':mobile.get('services_missing'),
+          'mobile_width':mobile.get('width'),'mobile_scroll_width':mobile.get('scroll_width'),
+          'mobile_overflow':mobile.get('scroll_width',0)>mobile.get('width',0)+3}
+        with app.db() as c:
+            result=app.save_manual_site(c,str(name),str(city),str(category),url,observations=observations)
+            if not result.get('rejected'):
+                try:
+                    import System
+                    from System.IO import MemoryStream
+                    from Microsoft.Web.WebView2.Core import CoreWebView2CapturePreviewImageFormat
+                    stream=MemoryStream(); tasks=[]
+                    def capture():
+                        tasks.append(self.browser.native.webview.CoreWebView2.CapturePreviewAsync(
+                          CoreWebView2CapturePreviewImageFormat.Png,stream))
+                    self.browser.native.Invoke(System.Action(capture))
+                    if tasks and tasks[0].Wait(15000):
+                        folder=app.DATA/'evidence';folder.mkdir(exist_ok=True)
+                        filename=f"{result['id']}-desktop.png"
+                        (folder/filename).write_bytes(bytes(stream.ToArray()))
+                        row=c.execute('SELECT analysis FROM companies WHERE id=?',(result['id'],)).fetchone()
+                        analysis=json.loads(row['analysis']);analysis['details']['screenshot']='/evidence/'+filename
+                        c.execute('UPDATE companies SET analysis=? WHERE id=?',(json.dumps(analysis,ensure_ascii=False),result['id']))
+                except Exception as exc:
+                    app.event(c,'screenshot_failed',str(exc)[:300])
+        return result
 
 
 def ensure_webview_runtime():
@@ -47,16 +128,26 @@ def main():
             thread.join()
             return
         ensure_webview_runtime()
+        marker=app.DATA/'clear-browser-profile'
+        profile=app.DATA/'browser-profile'
+        if marker.exists():
+            if profile.exists(): shutil.rmtree(profile)
+            marker.unlink()
         if '--gui-smoke' in sys.argv:
             (app.DATA/'gui-smoke-ok.txt').unlink(missing_ok=True)
             (app.DATA/'Liniya-window.png').unlink(missing_ok=True)
             (app.DATA/'gui-error.txt').unlink(missing_ok=True)
         import webview
         url=f'http://127.0.0.1:{server.server_address[1]}/'
+        bridge=SiteBridge()
         window=webview.create_window('Линия — поиск клиентов',url,width=1320,height=860,
-                                     min_size=(880,620),background_color='#f5f7f8',
+                                     min_size=(880,620),background_color='#f5f7f8',js_api=bridge,
                                      text_select=True,confirm_close=False)
+        if '--gui-smoke' in sys.argv:
+            (app.DATA/'gui-phase.txt').write_text('window-created',encoding='utf-8')
         def gui_smoke():
+            if '--gui-smoke' in sys.argv:
+                (app.DATA/'gui-phase.txt').write_text('callback-started',encoding='utf-8')
             if '--gui-smoke' not in sys.argv: return
             exit_code=1
             try:
@@ -81,6 +172,22 @@ def main():
                 window.evaluate_js("navigate('companies')")
                 active=window.evaluate_js("Array.from(document.querySelectorAll('.nav-item.active')).map(el=>el.dataset.target).join(',')")
                 if active!='companies': raise RuntimeError('Боковое меню не переключилось на компании')
+                # Exercise a real website through the packaged window and verify persistence.
+                bridge.open_website('https://www.mastercuts.ru/')
+                for _ in range(60):
+                    try:
+                        current=bridge.browser.evaluate_js('location.href')
+                        if current and 'mastercuts.ru' in current and bridge.browser.evaluate_js('document.readyState')=='complete': break
+                    except Exception: pass
+                    time.sleep(.5)
+                result=bridge.analyze_current('Мастерская','Калуга','Барбершоп')
+                if not result.get('findings') or not result.get('id'):
+                    raise RuntimeError('Реальный сайт не дал подтверждённый отчёт')
+                with app.db() as c:
+                    saved=c.execute('SELECT analysis,draft_message FROM companies WHERE id=?',(result['id'],)).fetchone()
+                    if not saved or 'Мастерская' not in saved['draft_message']:
+                        raise RuntimeError('Отчёт и сообщение не сохранились')
+                bridge.browser.destroy();bridge.browser=None
                 time.sleep(.8)  # Let WebView2 paint after the navigation test.
                 # Capture the actual rendered WebView2 surface inside the native window.
                 import System
@@ -109,7 +216,10 @@ def main():
                 # rendered and all screens were reachable before we exit.
                 time.sleep(.5)
                 os._exit(exit_code)
-        webview.start(gui_smoke,gui='edgechromium',debug=False)
+        if '--gui-smoke' in sys.argv:
+            (app.DATA/'gui-phase.txt').write_text('starting-webview',encoding='utf-8')
+        webview.start(gui_smoke,gui='edgechromium',debug=False,
+                      private_mode=False,storage_path=str(app.DATA/'browser-profile'))
         if '--gui-smoke' in sys.argv and not (app.DATA/'gui-smoke-ok.txt').exists():
             detail=(app.DATA/'gui-error.txt').read_text(encoding='utf-8') if (app.DATA/'gui-error.txt').exists() else ''
             raise RuntimeError('Встроенный интерфейс не прошёл проверку. '+detail)
