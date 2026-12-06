@@ -31,8 +31,11 @@ class SiteBridge:
     def open_website(self, url):
         url=app.safe_url(str(url).strip())
         if self.browser is None:
-            self.open_browser()
-        self.browser.load_url(url)
+            import webview
+            self.browser = webview.create_window('Линия — сайт компании', url,
+                                                 width=1050, height=800, min_size=(390,600))
+        else:
+            self.browser.load_url(url)
         return {'ok': True}
 
     def logout(self):
@@ -180,6 +183,8 @@ def main():
                         if current and 'mastercuts.ru' in current and bridge.browser.evaluate_js('document.readyState')=='complete': break
                     except Exception: pass
                     time.sleep(.5)
+                if 'mastercuts.ru' not in (bridge.browser.get_current_url() or ''):
+                    raise RuntimeError('Сайт не открылся в окне: '+str(bridge.browser.get_current_url()))
                 result=bridge.analyze_current('Мастерская','Калуга','Барбершоп')
                 if not result.get('findings') or not result.get('id'):
                     raise RuntimeError('Реальный сайт не дал подтверждённый отчёт')
