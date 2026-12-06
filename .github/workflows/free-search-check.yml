@@ -1,0 +1,26 @@
+name: Verify free Tavily search (no EXE)
+on:
+  push:
+    branches: ["fix/free-tavily-discovery"]
+  workflow_dispatch:
+jobs:
+  live-search:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: yuricrm
+    env:
+      LINIYA_TAVILY_KEY: ${{ secrets.TAVILY_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm free account key is supplied privately
+        shell: pwsh
+        run: |
+          if (-not $env:LINIYA_TAVILY_KEY) { throw 'Set the free Tavily key as GitHub Actions secret TAVILY_API_KEY. No search was attempted.' }
+      - run: python -m unittest -v test_app.py
+      - name: Check real search and verified site evidence
+        run: python live_tavily_check.py
